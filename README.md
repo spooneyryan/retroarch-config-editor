@@ -1,0 +1,94 @@
+# RetroArch Config Editor
+
+A browser-based editor for RetroArch configuration files. Point it at your RetroArch folder and it loads
+`retroarch.cfg`, core / game / folder overrides, core options (`.opt`), input remaps (`.rmp`) and shader
+presets (`.slangp`, `.glslp`, `.cgp`), then lets you edit them one at a time or in bulk.
+
+It is a static site: plain HTML, CSS and JavaScript with no build step, no dependencies and no server.
+Your files are read and written by the browser on your own machine. Nothing is uploaded.
+
+## What it does
+
+- **Editor** – every setting as a typed control (switches, dropdowns, numbers, paths), grouped into
+  categories, with descriptions for the common ones. Unknown settings still show up and stay editable.
+  Override files show what each value would be without the override ("retroarch.cfg: false").
+  A raw text mode is one click away.
+- **Search** – find a key or value across every file, edit matches inline, or set / remove all matches at once.
+- **Compare** – settings as rows, files as columns. Differences are highlighted; click any cell to edit it.
+- **Batch** – set a value everywhere, remove keys by wildcard, rename a key, find and replace inside values
+  (handy after moving your RetroArch or ROM folder), copy settings from one file to many, strip overrides
+  that only repeat the inherited value, convert path separators, tidy formatting. Every operation has a preview.
+- **Changes** – a line-by-line diff of everything unsaved, with save / revert per file.
+- Undo / redo for every edit including batch operations, `.bak` backups before overwriting, a one-click
+  zip backup of everything loaded, create / duplicate / delete files.
+
+Files are edited losslessly: comments, blank lines, `#include` / `#reference` lines, indentation and line
+endings are preserved, and only the lines you actually change are rewritten.
+
+## Hosting on GitHub Pages
+
+1. Create a repository and push these files to it (keep `index.html` at the top level).
+2. In the repository: **Settings → Pages → Build and deployment → Source: Deploy from a branch**,
+   pick your branch and the `/ (root)` folder, and save.
+3. After a minute the site is live at `https://<user>.github.io/<repo>/`.
+
+The empty `.nojekyll` file tells GitHub Pages to serve the files as they are.
+
+To run it locally, serve the folder with any static server, for example:
+
+```
+python -m http.server 8765
+```
+
+and open <http://localhost:8765>. Add `?demo` to the address to jump straight into the built-in sample folder.
+
+## Browser support
+
+| Browser | Open a folder | Save |
+| --- | --- | --- |
+| Chrome, Edge, other Chromium (desktop) | "Open folder": real read/write access | Written back in place |
+| Firefox, Safari | "Import folder": read-only | Changed files download as a `.zip` to extract over the originals |
+
+Chromium browsers refuse to open some system locations for writing, for example `AppData` and `Program Files`
+on Windows, `~/.config` on Linux and `~/Library` on macOS. If your RetroArch config lives in one of those,
+use **Import folder** instead: everything works the same, and saving gives you a zip.
+
+## Before you save
+
+Close RetroArch first. With *Save configuration on quit* enabled it rewrites `retroarch.cfg` when it exits,
+which would undo edits made while it was running. The editor warns you if a file changed on disk after it
+was loaded.
+
+## What gets scanned
+
+Always: `.cfg`, `.opt`, `.rmp`, `.slangp`, `.glslp`, `.cgp`.
+
+Skipped by default, switchable under Settings: controller profiles (`autoconfig/`), overlays, the stock shader
+libraries (`shaders_slang/` and friends) and cheat files. These can add thousands of files.
+
+Never scanned unless you choose "Every folder": `cores`, `thumbnails`, `assets`, `database`, `info`, `saves`,
+`states`, `system`, `screenshots`, `logs`, `downloads`, `playlists`, `roms`.
+
+## Project layout
+
+```
+index.html          page shell
+css/app.css         styles (dark and light)
+js/parser.js        lossless config parser, line diff
+js/schema.js        categories, labels, types and descriptions for known settings
+js/store.js         loaded files, undo/redo, override inheritance
+js/fsio.js          folder access, scanning, saving, zip export
+js/batch.js         batch operations
+js/ui.js            DOM helpers, dialogs, typed controls
+js/sidebar.js       file tree
+js/view-*.js        Editor, Search, Compare, Batch, Changes
+js/app.js           open / save flows, top bar, shortcuts
+js/demo.js          sample data for "Try the demo"
+tests/run.js        logic tests: node tests/run.js
+```
+
+Shortcuts: `Ctrl+S` save the current file, `Ctrl+Shift+S` save all, `Ctrl+K` search, `Ctrl+Z` / `Ctrl+Y` undo / redo.
+
+To teach the editor about more settings, add `S(...)` lines in `js/schema.js`.
+
+This project is not affiliated with RetroArch or Libretro.
