@@ -59,6 +59,10 @@
     check: 'm5 12 5 5 9-10',
     upload: 'M12 15V3 M7 8l5-5 5 5 M5 21h14',
     archive: 'M3 4h18v5H3z M5 9v11h14V9 M10 13h4',
+    up: 'M12 19V5 M6 11l6-6 6 6',
+    down: 'M12 5v14 M6 13l6 6 6-6',
+    edit: 'M4 20h4L19 9l-4-4L4 16z M13 7l4 4',
+    pin: 'M6 3h12v18l-6-4-6 4z',
   };
   function icon(name) {
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');

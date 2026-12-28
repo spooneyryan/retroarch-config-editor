@@ -3,8 +3,8 @@
 const path = require('path');
 const assert = require('assert');
 
-for (const f of ['parser', 'schema', 'store', 'fsio', 'batch', 'backup']) require(path.join(__dirname, '..', 'js', f + '.js'));
-const { cfg, store, batch, schema, diff, fsio, backup } = globalThis.RA;
+for (const f of ['parser', 'schema', 'store', 'pages', 'fsio', 'batch', 'backup']) require(path.join(__dirname, '..', 'js', f + '.js'));
+const { cfg, store, batch, schema, diff, fsio, backup, pages } = globalThis.RA;
 
 let passed = 0;
 const failures = [];
@@ -372,6 +372,152 @@ test('restore un-deletes a file and drops a wrapping top-level folder', async ()
 
 test('backup file names sort by time', () => {
   assert.strictEqual(backup.zipName('backup', new Date(2026, 11, 27, 9, 5, 3)), 'retroarch-backup-20261227-090503.zip');
+});
+
+/* ---------------------------------------------------------------- task pages */
+const TASK_FILES = [
+  { path: 'retroarch.cfg', text: 'video_vsync = "true"\naudio_latency = "64"\ninput_player1_a = "x"\ninput_player1_a_btn = "1"\ninput_player1_joypad_index = "0"\n' },
+  { path: 'config/Snes9x/Snes9x.cfg', text: 'audio_latency = "48"\n' },
+  { path: 'config/Snes9x/Star Fox.cfg', text: 'audio_latency = "32"\nrun_ahead_enabled = "true"\n' },
+  { path: 'config/Snes9x/Snes9x.opt', text: 'snes9x_region = "auto"\nsnes9x_audio_filter = "on"\n' },
+  { path: 'config/mGBA/mGBA.opt', text: 'mgba_frameskip = "0"\nmgba_gb_region = "auto"\n' },
+];
+const fakeStorage = () => {
+  const data = {};
+  globalThis.localStorage = { getItem: (k) => (k in data ? data[k] : null), setItem: (k, v) => { data[k] = String(v); } };
+  pages._reset();
+  return data;
+};
+const rowsOf = (sec) => sec.rows.map((r) => (r.file ? r.file.name : '?') + ':' + r.key);
+
+test('page patterns: words match anywhere, * fits the whole key, ! leaves keys out', () => {
+  const t = pages.compilePattern('Resolution input_player1_*_btn !audio');
+  assert.strictEqual(t('beetle_psx_hw_internal_resolution'), true);
+  assert.strictEqual(t('input_player1_a_btn'), true);
+  assert.strictEqual(t('input_player2_a_btn'), false);
+  assert.strictEqual(t('audio_resolution'), false);
+  assert.strictEqual(pages.compilePattern('!*_btn')('input_a'), true);
+  assert.strictEqual(pages.compilePattern('!*_btn')('input_a_btn'), false);
+  assert.strictEqual(pages.compilePattern('a.b')('axb'), false);
+  assert.strictEqual(pages.compilePattern('   ')('anything'), false);
+});
+
+test('built-in pages are well formed', () => {
+  const ids = pages.builtin.map((p) => p.id);
+  assert.strictEqual(new Set(ids).size, ids.length);
+  for (const p of pages.builtin) {
+    assert.ok(p.builtin && p.title && p.desc && p.sections.length, p.id);
+    for (const s of p.sections) {
+      assert.ok(s.title && s.items.length, p.id + ' / ' + s.title);
+      for (const it of s.items) assert.ok(it.key || it.match, p.id + ' / ' + s.title);
+    }
+  }
+});
+
+test('a page resolves against the file it is pointed at, including what that file inherits', () => {
+  store.load(TASK_FILES, 'list', null, 't');
+  const page = pages.normalizePage({ title: 'T', sections: [
+    { title: 'A', items: ['audio_latency', 'video_vsync', 'not_a_real_key'] },
+    { title: 'B', items: [{ match: 'input_player1_* !*_index' }, 'audio_latency'] },
+  ] });
+  const main = store.mainFile(), fox = store.byPath('config/Snes9x/Star Fox.cfg');
+  let secs = pages.resolve(page, main);
+  assert.deepStrictEqual(rowsOf(secs[0]), ['retroarch.cfg:audio_latency', 'retroarch.cfg:video_vsync', 'retroarch.cfg:not_a_real_key']);
+  assert.deepStrictEqual(rowsOf(secs[1]), ['retroarch.cfg:input_player1_a', 'retroarch.cfg:input_player1_a_btn']); // audio_latency only once per page
+  assert.strictEqual(pages.look(main, 'not_a_real_key').state, 'absent');
+
+  secs = pages.resolve(page, fox);
+  assert.deepStrictEqual(rowsOf(secs[1]), ['Star Fox.cfg:input_player1_a', 'Star Fox.cfg:input_player1_a_btn']); // found through the parents
+  const lat = pages.look(fox, 'audio_latency'), vs = pages.look(fox, 'video_vsync');
+  assert.deepStrictEqual([lat.state, lat.value, lat.inherited.file.name, lat.inherited.value], ['set', '32', 'Snes9x.cfg', '48']);
+  assert.deepStrictEqual([vs.state, vs.value, vs.inherited.file.name], ['inherited', 'true', 'retroarch.cfg']);
+  assert.strictEqual(pages.needsTarget(page), true);
+});
+
+test('rules can gather across files, and pinned settings stay with their file', () => {
+  store.load(TASK_FILES, 'list', null, 't');
+  const page = pages.normalizePage({ title: 'T', sections: [{ title: 'A', items: [
+    { match: 'region filter !audio', across: ['core-options', 'game-options'] },
+    { key: 'mgba_frameskip', file: 'config/mGBA/mGBA.opt' },
+    { key: 'x', file: 'RetroArch/config/mGBA/mGBA.opt' },   // pinned while a higher folder was open
+    { key: 'y', file: 'config/Gone/Gone.opt' },
+  ] }] });
+  const sec = pages.resolve(page, null)[0];
+  assert.deepStrictEqual(rowsOf(sec), ['mGBA.opt:mgba_gb_region', 'Snes9x.opt:snes9x_region', 'mGBA.opt:mgba_frameskip', 'mGBA.opt:x', '?:y']);
+  assert.deepStrictEqual(sec.rows.map((r) => r.origin), ['across', 'across', 'pinned', 'pinned', 'pinned']);
+  assert.strictEqual(sec.rows[4].path, 'config/Gone/Gone.opt');
+  assert.strictEqual(pages.needsTarget(page), false);
+});
+
+test('overriders are the configs layered on top of a file', () => {
+  store.load(TASK_FILES, 'list', null, 't');
+  const names = (f) => pages.overriders(f).map((o) => o.name);
+  assert.deepStrictEqual(names(store.mainFile()), ['Snes9x.cfg', 'Star Fox.cfg']);
+  assert.deepStrictEqual(names(store.byPath('config/Snes9x/Snes9x.cfg')), ['Star Fox.cfg']);
+  assert.deepStrictEqual(names(store.byPath('config/Snes9x/Star Fox.cfg')), []);
+  assert.deepStrictEqual(names(store.byPath('config/mGBA/mGBA.opt')), []);
+});
+
+test('page data from outside is cleaned up', () => {
+  assert.strictEqual(pages.normalizePage({ title: '   ' }), null);
+  assert.strictEqual(pages.normalizePage('nope'), null);
+  const p = pages.normalizePage({ title: '  My\n page ', desc: 5, extra: 1, sections: [
+    { title: '', collapsed: 'yes', items: ['ok', { key: 'a b=c' }, { key: '' }, { key: 'k', file: '\\x\\y.cfg' }, { match: ' ' }, { match: 'm', across: ['bogus'] },
+      { match: 'm', across: ['remap', 'remap', 'bogus'] }, 7, null] },
+    'junk',
+  ] });
+  assert.deepStrictEqual(p, { id: '', title: 'My page', desc: '', sections: [{ title: 'Settings', items: [
+    { key: 'ok' }, { key: 'abc' }, { key: 'k', file: 'x/y.cfg' }, { match: 'm', across: ['remap'] },
+  ] }] });
+});
+
+test('your own pages: create, add without duplicates, copy, and survive a reload', () => {
+  const data = fakeStorage();
+  const page = pages.create('Handheld', 'for the deck');
+  assert.strictEqual(pages.addItems(page, 'Screen', ['video_vsync', { key: 'video_vsync' }, { key: 'a', file: 'x.opt' }]), 2);
+  assert.strictEqual(pages.addItems(page, 'Other', ['video_vsync', { key: 'a', file: 'X.OPT' }, { match: 'm' }]), 1);
+  assert.deepStrictEqual(page.sections.map((s) => [s.title, s.items.length]), [['Screen', 2], ['Other', 1]]);
+  assert.strictEqual(pages.create('Handheld').title, 'Handheld 2');
+  const mine = pages.copy(pages.builtin[0]);
+  assert.strictEqual(mine.title, 'My input lag');
+  assert.ok(!mine.builtin && mine.id !== pages.builtin[0].id);
+  mine.sections[0].items.length = 0;
+  assert.ok(pages.builtin[0].sections[0].items.length > 0); // the copy does not share data with the original
+
+  pages._reset(); // as if the tab was reloaded
+  assert.ok(data[pages.STORE_KEY]);
+  assert.deepStrictEqual(pages.custom().map((p) => p.title), ['Handheld', 'Handheld 2', 'My input lag']);
+  assert.deepStrictEqual(pages.get(page.id).sections[0].items, [{ key: 'video_vsync' }, { key: 'a', file: 'x.opt' }]);
+  assert.strictEqual(pages.remove(page.id), true);
+  pages._reset();
+  assert.strictEqual(pages.get(page.id), null);
+  delete globalThis.localStorage;
+  pages._reset();
+});
+
+test('pages export and import; other files are refused', () => {
+  fakeStorage();
+  const page = pages.create('Share me');
+  pages.addItems(page, 'S', ['audio_latency', { match: 'x*', across: ['remap'] }]);
+  const text = pages.exportJSON([page]);
+  const back = pages.importJSON(text);
+  assert.strictEqual(back.length, 1);
+  assert.strictEqual(back[0].title, 'Share me 2');
+  assert.notStrictEqual(back[0].id, page.id);
+  assert.deepStrictEqual(back[0].sections, page.sections);
+  assert.throws(() => pages.importJSON('not json'), /not valid JSON/);
+  assert.throws(() => pages.importJSON('{"pages":[]}'), /does not contain task pages/);
+  assert.throws(() => pages.importJSON('{"kind":"task-pages","pages":[{"title":""}]}'), /no usable pages/);
+  delete globalThis.localStorage;
+  pages._reset();
+});
+
+test('without browser storage, pages still work for the session', () => {
+  pages._reset();
+  const page = pages.create('Temp');
+  assert.strictEqual(pages.save(), false);
+  assert.strictEqual(pages.get(page.id), page);
+  pages._reset();
 });
 
 (async () => {

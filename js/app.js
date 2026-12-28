@@ -5,7 +5,7 @@
   const { h, ui, store, cfg, fsio } = RA;
 
   const app = (RA.app = {});
-  const VIEW_ORDER = ['editor', 'search', 'compare', 'batch', 'changes'];
+  const VIEW_ORDER = ['editor', 'tasks', 'search', 'compare', 'batch', 'changes'];
   const PREFS_KEY = 'ra-config-editor-prefs';
   let active = 'editor';
   let els = {};

@@ -55,10 +55,13 @@
   S('video_frame_delay', 'int', 'Frame delay (ms)', 'Wait this long after VSync before running the core. Lowers latency, risks stutter.', range(0, 19, 1));
   S('video_frame_delay_auto', 'bool', 'Automatic frame delay', 'Lower the frame delay temporarily to avoid dropped frames.');
   S('video_max_swapchain_images', 'int', 'Max swapchain images', '2 = lowest latency double buffering, 3 = triple buffering.', range(1, 4, 1));
+  S('video_waitable_swapchains', 'bool', 'Waitable swapchains', 'Direct3D 11 and 12: hard-synchronise the CPU and GPU to lower latency.');
+  S('video_max_frame_latency', 'int', 'Maximum frame latency', 'Direct3D 11 and 12: how many frames the driver may queue.');
   S('video_threaded', 'bool', 'Threaded video', 'Run the video driver on its own thread. Can help performance, hurts latency and smoothness.');
   S('video_black_frame_insertion', 'int', 'Black frame insertion', 'Insert black frame(s) between frames for motion clarity on high refresh displays. 0 = off.', range(0, 15, 1));
   S('video_smooth', 'bool', 'Bilinear filtering', 'Slightly blur the image to take the edge off hard pixels.');
   S('video_scale_integer', 'bool', 'Integer scale', 'Scale only in whole-number steps.');
+  S('video_scale_integer_axis', 'int', 'Integer scale axis', 'Which axes integer scaling applies to.');
   S('video_scale_integer_overscale', 'bool', 'Integer scale overscale', 'Round the integer scale up instead of down.');
   S('video_scale_integer_scaling', 'enum', 'Integer scale mode', '', opts([['0', 'Underscale'], ['1', 'Overscale'], ['2', 'Smart']]));
   S('video_scale', 'float', 'Windowed scale', 'Window size as a multiple of the core viewport size.', range(1, 10, 0.1));
@@ -177,6 +180,7 @@
   S('run_ahead_frames', 'int', 'Run-ahead frames', '', range(1, 12, 1));
   S('run_ahead_secondary_instance', 'bool', 'Run-ahead second instance', 'Use a second core instance: fewer audio glitches, more CPU.');
   S('run_ahead_hide_warnings', 'bool', 'Hide run-ahead warnings', '');
+  S('preemptive_frames_hide_warnings', 'bool', 'Hide preemptive frames warnings', '');
   S('preemptive_frames_enable', 'bool', 'Preemptive frames', 'Rerun core logic with the latest input when the controller state changes.');
   S('rewind_enable', 'bool', 'Rewind', 'Costs performance while playing.');
   S('rewind_granularity', 'int', 'Rewind frames', 'Frames rewound per step.', range(1, 32768, 1));
@@ -277,6 +281,10 @@
   S('video_message_color', 'string', 'Notification colour', 'Hex RRGGBB, for example ffff00.');
   S('video_msg_bgcolor_enable', 'bool', 'Notification background', '');
   S('fps_show', 'bool', 'Show framerate', '');
+  S('notification_show_autoconfig', 'bool', 'Notify when a controller is configured', '');
+  S('notification_show_fast_forward', 'bool', 'Show the fast-forward indicator', '');
+  S('notification_show_config_override_load', 'bool', 'Notify when an override loads', '');
+  S('notification_show_remap_load', 'bool', 'Notify when a remap loads', '');
   S('fps_update_interval', 'int', 'Framerate update interval (frames)', '');
   S('framecount_show', 'bool', 'Show frame count', '');
   S('memory_show', 'bool', 'Show memory usage', '');

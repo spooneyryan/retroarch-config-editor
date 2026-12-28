@@ -13,6 +13,9 @@ Your files are read and written by the browser on your own machine. Nothing is u
   categories, with descriptions for the common ones. Unknown settings still show up and stay editable.
   Override files show what each value would be without the override ("retroarch.cfg: false").
   A raw text mode is one click away.
+- **Tasks** – pages that gather related settings in one place, wherever they sit in RetroArch's menu and
+  whichever file they live in: input lag, controllers, hotkeys, saves, folders and more. Build your own too.
+  See below.
 - **Search** – find a key or value across every file, edit matches inline, or set / remove all matches at once.
 - **Compare** – settings as rows, files as columns. Differences are highlighted; click any cell to edit it.
 - **Batch** – set a value everywhere, remove keys by wildcard, rename a key, find and replace inside values
@@ -60,6 +63,31 @@ Close RetroArch first. With *Save configuration on quit* enabled it rewrites `re
 which would undo edits made while it was running. The editor warns you if a file changed on disk after it
 was loaded.
 
+## Task pages
+
+The **Tasks** tab holds pages built around a job rather than around RetroArch's menu. "Input lag", for
+example, puts run-ahead, frame delay, VSync, swapchain images, the polling mode and audio latency on one
+page, though RetroArch spreads them over four menus.
+
+- **Editing** picks the file a page works on: `retroarch.cfg` or any override. Pointed at an override, a
+  page shows what that core or game inherits, and changing a value there adds the override for you.
+- A chip such as "5 overrides" lists the files that set a different value on top of the one you are looking at.
+- Settings the file does not have are folded away at the end of each section. Change one, or press **+**, to add it.
+- "Across all cores" gathers look-alike core options (internal resolution, frameskip, region and so on)
+  from every core options file onto one page.
+
+Your own pages can hold three kinds of entry:
+
+- a setting that follows the file the page is editing;
+- a setting pinned to one file, such as a core option, a remap or a shader parameter;
+- a rule, which gathers every setting whose key fits a pattern, in the page's file or in every loaded
+  file of the kinds you tick. `resolution upscal*` matches any key containing "resolution" or fitting
+  `upscal*`; `!audio` leaves keys out.
+
+Start from "New page" or "Customise a copy" on a built-in page, or use the bookmark button on any row in
+the Editor. "Edit layout" reorders and removes entries and sections. Pages are kept in this browser's
+local storage; export them as a `.json` file to back them up or move them to another browser.
+
 ## Backup and restore
 
 The **Backup** button in the top bar makes a `.zip` of your config files as they are on disk, without any
@@ -101,11 +129,12 @@ css/app.css         styles (dark and light)
 js/parser.js        lossless config parser, line diff
 js/schema.js        categories, labels, types and descriptions for known settings
 js/store.js         loaded files, undo/redo, override inheritance
+js/pages.js         task pages: the built-in ones, your own, and how they resolve against files
 js/fsio.js          folder access, scanning, saving, zip reading and writing
 js/batch.js         batch operations
 js/ui.js            DOM helpers, dialogs, typed controls
 js/sidebar.js       file tree
-js/view-*.js        Editor, Search, Compare, Batch, Changes
+js/view-*.js        Editor, Tasks, Search, Compare, Batch, Changes
 js/backup.js        backup and restore
 js/app.js           open / save flows, top bar, shortcuts
 js/demo.js          sample data for "Try the demo"
@@ -114,6 +143,7 @@ tests/run.js        logic tests: node tests/run.js
 
 Shortcuts: `Ctrl+S` save the current file, `Ctrl+Shift+S` save all, `Ctrl+K` search, `Ctrl+Z` / `Ctrl+Y` undo / redo.
 
-To teach the editor about more settings, add `S(...)` lines in `js/schema.js`.
+To teach the editor about more settings, add `S(...)` lines in `js/schema.js`. Built-in task pages are
+the `BUILTIN` list in `js/pages.js`.
 
 This project is not affiliated with RetroArch or Libretro.

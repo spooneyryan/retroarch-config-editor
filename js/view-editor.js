@@ -226,6 +226,7 @@
     const inhEl = inherited ? h('span.row-inh') : null;
     const resetBtn = ui.button('Reset', { icon: 'reset', iconOnly: true, kind: 'ghost', onclick: reset });
     const delBtn = ui.button('Remove this setting from the file', { icon: 'trash', iconOnly: true, kind: 'ghost', onclick: remove });
+    const pinBtn = ui.button('Add to a task page', { icon: 'pin', iconOnly: true, kind: 'ghost', onclick: () => RA.views.tasks.pin(file, line.key) });
     const ctl = ui.control(info, line.value, commit);
 
     row.el = h('div.row', { dataset: { line: line.id } },
@@ -234,7 +235,7 @@
         h('div.row-sub', h('code.row-key', line.key), inhEl),
         info.desc ? h('div.row-desc', info.desc) : null),
       h('div.row-ctl', ctl),
-      h('div.row-acts', resetBtn, delBtn));
+      h('div.row-acts', resetBtn, pinBtn, delBtn));
 
     row.isModified = () => row.base === undefined ? !file.isNew : row.base !== line.value;
     row.differs = () => !inherited || inherited.value !== line.value;
