@@ -28,6 +28,7 @@
       h('div.summary', dirty.length + (dirty.length === 1 ? ' file has' : ' files have') + ' unsaved changes'),
       dirMode ? h('label.chip-toggle', { title: 'Before a file is overwritten, its previous contents are written next to it as <name>.bak' }, backup, h('span', 'Keep .bak backups')) : null,
       h('span.spacer'),
+      dirty.some((f) => !f.isNew) ? ui.button('Back up originals', { icon: 'archive', title: 'Keep a .zip of these files as they are on disk now, before your changes', onclick: () => RA.backup.open('changed') }) : null,
       ui.button('Revert all', { icon: 'reset', onclick: () => RA.app.revertFiles(dirty) }),
       dirMode ? ui.button('Download as .zip', { icon: 'download', title: 'Download the changed files without writing to disk', onclick: () => RA.app.exportZip(dirty.filter((f) => !f.deleted), 'changed') }) : null,
       ui.button(dirMode ? 'Save all' : 'Download all as .zip', { icon: dirMode ? 'save' : 'download', kind: 'primary', onclick: () => RA.app.saveFiles(dirty) })));

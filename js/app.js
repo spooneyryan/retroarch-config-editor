@@ -13,7 +13,7 @@
 
   /* ---------------------------------------------------------------- prefs */
   function loadPrefs() {
-    const base = { backup: true, theme: 'auto', scan: Object.assign({}, fsio.DEFAULT_OPTIONS) };
+    const base = { backup: true, snapshot: false, theme: 'auto', scan: Object.assign({}, fsio.DEFAULT_OPTIONS) };
     try {
       const saved = JSON.parse(localStorage.getItem(PREFS_KEY) || '{}');
       Object.assign(base, saved, { scan: Object.assign(base.scan, saved.scan || {}) });
@@ -38,6 +38,8 @@
     els.busy.hidden = false;
   }
   function idle() { els.busy.hidden = true; }
+  app.busy = busy;
+  app.idle = idle;
   const onProgress = (p) => busy(p.phase === 'scan' ? 'Scanning… ' + p.found + ' config files found' : 'Reading files… ' + p.done + ' / ' + p.total);
 
   /* ---------------------------------------------------------------- opening */
@@ -203,12 +205,22 @@
       if (choice === 'skip') files = files.filter((f) => !conflicts.includes(f));
     }
 
+    // Optional dated snapshot of everything this save is about to overwrite or delete.
+    let snapshot = null;
+    if (app.prefs.snapshot) {
+      try { snapshot = await RA.backup.presave(files); }
+      catch (e) {
+        console.error('snapshot failed', e);
+        return ui.toast('Could not write the pre-save snapshot, so nothing was saved: ' + e.message, 'error');
+      }
+    }
+
     busy('Saving…');
     const failed = [], removed = [];
     let written = 0;
     for (const f of files) {
       try {
-        if (app.prefs.backup && !f.isNew && f.diskText !== undefined) await fsio.writeFile(store.root, f.path + '.bak', f.diskText);
+        if (app.prefs.backup && !f.isNew && f.diskText !== undefined) await fsio.writeFile(store.root, f.path + '.bak', f.diskBytes || f.diskText);
         if (f.deleted) {
           await fsio.removeFile(store.root, f.path);
           removed.push(f);
@@ -228,7 +240,10 @@
     const parts = [];
     if (written) parts.push('Saved ' + written + (written === 1 ? ' file' : ' files'));
     if (removed.length) parts.push('deleted ' + removed.length);
-    if (parts.length) ui.toast(parts.join(', ') + (app.prefs.backup ? ' (.bak backups kept).' : '.'), 'ok');
+    const kept = [];
+    if (app.prefs.backup) kept.push('.bak backups kept');
+    if (snapshot) kept.push('snapshot in ' + snapshot);
+    if (parts.length) ui.toast(parts.join(', ') + (kept.length ? ' (' + kept.join('; ') + ').' : '.'), 'ok', snapshot ? 6000 : 0);
     if (failed.length) ui.toast(failed.length + ' could not be saved (first: ' + failed[0].file.path + ': ' + failed[0].error.message + ').', 'error');
   };
 
@@ -245,18 +260,11 @@
     if (live.length) ui.toast('Downloaded ' + live.length + (live.length === 1 ? ' file' : ' files') + '. Copy ' + (live.length === 1 ? 'it' : 'them') + ' over the originals to apply.', 'ok', 6000);
   }
 
-  function zipName(label) {
-    const d = new Date();
-    const pad = (n) => String(n).padStart(2, '0');
-    const stamp = d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate()) + '-' + pad(d.getHours()) + pad(d.getMinutes());
-    return 'retroarch-' + label + '-' + stamp + '.zip';
-  }
+  const zipName = (label) => RA.backup.zipName(label);
 
-  // mode 'backup' exports files exactly as they were loaded; anything else exports the current text.
+  // Exports the current (edited) text of files. Backups of the on-disk versions live in backup.js.
   app.exportZip = function (files, label) {
-    const entries = label === 'backup'
-      ? files.filter((f) => !f.isNew).map((f) => ({ path: f.path, text: f.diskText }))
-      : files.map((f) => ({ path: f.path, text: f.text }));
+    const entries = files.map((f) => ({ path: f.path, text: f.text }));
     if (!entries.length) return ui.toast('Nothing to export.');
     fsio.download(fsio.makeZip(entries), zipName(label));
     ui.toast('Downloaded ' + entries.length + ' files as a .zip.', 'ok');
@@ -364,6 +372,7 @@
       return h('label.check', boxes[id], h('span', label, hint ? h('span.field-hint', ' ' + hint) : null));
     };
     const backup = h('input', { type: 'checkbox', checked: app.prefs.backup });
+    const snapshot = h('input', { type: 'checkbox', checked: app.prefs.snapshot });
     const theme = h('select', null, [['auto', 'Match system'], ['dark', 'Dark'], ['light', 'Light']].map((o) => h('option', { value: o[0], selected: o[0] === app.prefs.theme }, o[1])));
     ui.dialog({
       title: 'Settings',
@@ -374,6 +383,8 @@
         scanRow('everything', 'Every folder', 'no exclusions at all; slow on big installs'),
         h('h3', 'Saving'),
         h('label.check', backup, h('span', 'Keep a .bak copy next to each file before overwriting or deleting it')),
+        h('label.check', snapshot, h('span', 'Before each save, put the files it is about to change in a dated .zip',
+          h('span.field-hint', ' in ' + fsio.BACKUP_DIR + '/ (folders opened for read/write only)'))),
         h('h3', 'Appearance'),
         h('label.field', h('span.field-label', 'Theme'), theme)),
       actions: [{ label: 'Cancel', value: false }, { label: 'Apply', value: true, kind: 'primary' }],
@@ -384,6 +395,7 @@
       for (const id in boxes) { next[id] = boxes[id].checked; if (next[id] !== !!scan[id]) scanChanged = true; }
       app.setPref('scan', next);
       app.setPref('backup', backup.checked);
+      app.setPref('snapshot', snapshot.checked);
       app.setPref('theme', theme.value);
       if (RA.views.changes.mounted) { RA.views.changes.stale = true; if (active === 'changes') app.showView('changes'); }
       if (scanChanged && store.mode === 'dir') {
@@ -451,7 +463,7 @@
     els.barActions.append(
       els.undo, els.redo, h('span.bar-sep'),
       els.rescan,
-      ui.button('Back up everything as .zip', { icon: 'download', iconOnly: true, title: 'Download every loaded file, as it was when loaded, in one .zip', onclick: () => app.exportZip(store.files, 'backup') }),
+      ui.button('Backup', { icon: 'archive', title: 'Back up your config files, or restore them from a backup', onclick: () => RA.backup.open() }),
       ui.button('Settings', { icon: 'settings', iconOnly: true, onclick: openSettings }),
       ui.button('Open…', { icon: 'folder', title: 'Open a different folder', onclick: showWelcome }),
       els.saveAll);

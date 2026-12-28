@@ -19,8 +19,9 @@ Your files are read and written by the browser on your own machine. Nothing is u
   (handy after moving your RetroArch or ROM folder), copy settings from one file to many, strip overrides
   that only repeat the inherited value, convert path separators, tidy formatting. Every operation has a preview.
 - **Changes** – a line-by-line diff of everything unsaved, with save / revert per file.
-- Undo / redo for every edit including batch operations, `.bak` backups before overwriting, a one-click
-  zip backup of everything loaded, create / duplicate / delete files.
+- **Backup and restore** – zip up your configs before you change them, and put them back later. See below.
+- Undo / redo for every edit including batch operations, `.bak` copies before overwriting,
+  create / duplicate / delete files.
 
 Files are edited losslessly: comments, blank lines, `#include` / `#reference` lines, indentation and line
 endings are preserved, and only the lines you actually change are rewritten.
@@ -59,6 +60,29 @@ Close RetroArch first. With *Save configuration on quit* enabled it rewrites `re
 which would undo edits made while it was running. The editor warns you if a file changed on disk after it
 was loaded.
 
+## Backup and restore
+
+The **Backup** button in the top bar makes a `.zip` of your config files as they are on disk, without any
+unsaved edits. You choose what goes in:
+
+- **Every file loaded here** – everything in the sidebar.
+- **Only files with unsaved changes** – the versions your edits are about to replace.
+- **Whole config set** – scans the folder again and also takes controller profiles (`autoconfig/`), overlay
+  configs, cheats and playlists (`.lpl`), whether or not they are loaded in the editor. It still leaves out
+  cores, saves, states, thumbnails, system files and the stock shader libraries. Needs a folder opened with
+  "Open folder".
+
+The zip can be downloaded, or, for a folder opened read/write, saved into `editor-backups/` inside that
+folder. Turn on *Before each save, put the files it is about to change in a dated .zip* (in the Backup dialog
+or under Settings) to get a snapshot in the same place on every save. Snapshots are never deleted
+automatically.
+
+**Restore…** reads a backup from `editor-backups/` or any `.zip` you pick, shows what differs from your
+current files, and stages those files as unsaved changes. Nothing is written until you review them under
+Changes and save, and the whole restore is one undo step. Files of types the editor does not open, such as
+playlists, are left alone: extract those from the zip by hand. The backups are ordinary zip files, so you can
+also restore everything by extracting one over your RetroArch folder.
+
 ## What gets scanned
 
 Always: `.cfg`, `.opt`, `.rmp`, `.slangp`, `.glslp`, `.cgp`.
@@ -67,7 +91,7 @@ Skipped by default, switchable under Settings: controller profiles (`autoconfig/
 libraries (`shaders_slang/` and friends) and cheat files. These can add thousands of files.
 
 Never scanned unless you choose "Every folder": `cores`, `thumbnails`, `assets`, `database`, `info`, `saves`,
-`states`, `system`, `screenshots`, `logs`, `downloads`, `playlists`, `roms`.
+`states`, `system`, `screenshots`, `logs`, `downloads`, `playlists`, `roms`, and the editor's own `editor-backups`.
 
 ## Project layout
 
@@ -77,11 +101,12 @@ css/app.css         styles (dark and light)
 js/parser.js        lossless config parser, line diff
 js/schema.js        categories, labels, types and descriptions for known settings
 js/store.js         loaded files, undo/redo, override inheritance
-js/fsio.js          folder access, scanning, saving, zip export
+js/fsio.js          folder access, scanning, saving, zip reading and writing
 js/batch.js         batch operations
 js/ui.js            DOM helpers, dialogs, typed controls
 js/sidebar.js       file tree
 js/view-*.js        Editor, Search, Compare, Batch, Changes
+js/backup.js        backup and restore
 js/app.js           open / save flows, top bar, shortcuts
 js/demo.js          sample data for "Try the demo"
 tests/run.js        logic tests: node tests/run.js

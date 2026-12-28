@@ -120,7 +120,8 @@
       isNew: !!entry.isNew,
       deleted: false,
       doc,
-      diskText: entry.isNew ? undefined : entry.text || '', // exact bytes on disk, used for .bak backups
+      diskText: entry.isNew ? undefined : entry.text || '', // the file as loaded, used for backups
+      diskBytes: entry.bytes || null,                       // raw bytes, only when the text cannot reproduce them
       text: '',
       baseText: '',
       baseMap: new Map(),
@@ -329,6 +330,7 @@
   store.markSaved = function (file, info) {
     file.isNew = false;
     file.diskText = file.text;
+    file.diskBytes = null;
     file.baseText = file.text;
     file.baseMap = cfg.toMap(file.doc);
     if (info && info.handle) file.handle = info.handle;

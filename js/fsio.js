@@ -12,7 +12,10 @@
 
   // Folders that never hold configs but can hold tens of thousands of files.
   const SKIP_ALWAYS = ['cores', 'thumbnails', 'assets', 'database', 'info', 'saves', 'states', 'system',
-    'screenshots', 'logs', 'downloads', 'playlists', 'roms', '.git', 'node_modules'];
+    'screenshots', 'logs', 'downloads', 'playlists', 'roms', '.git', 'node_modules', 'editor-backups'];
+
+  // Where "Save into the folder" backups go, relative to the opened folder.
+  const BACKUP_DIR = 'editor-backups';
 
   // Folders with configs most people never hand-edit. Off by default, opt in from Settings.
   const OPTIONAL = {
@@ -47,6 +50,33 @@
     };
   }
 
+  // Every extension the editor can open, whatever the scan options say.
+  const EDITABLE_EXT = new Set(BASE_EXT.concat(['cht']));
+  function isEditableName(name) {
+    const dot = name.lastIndexOf('.');
+    return dot > 0 && EDITABLE_EXT.has(name.slice(dot + 1).toLowerCase());
+  }
+
+  /* A "whole config set" backup looks wider than the editor does: it adds controller
+   * profiles, overlay configs, cheats and playlists, but still leaves out the stock
+   * shader libraries (re-downloadable) and the heavy content folders. */
+  function makeBackupFilter() {
+    const ext = new Set(BASE_EXT.concat(['cht', 'lpl']));
+    const skip = new Set(SKIP_ALWAYS.filter((d) => d !== 'playlists').concat(OPTIONAL.shaderlibs.dirs));
+    return {
+      dir: (name) => !skip.has(name.toLowerCase()),
+      file: (name) => {
+        const dot = name.lastIndexOf('.');
+        return dot > 0 && ext.has(name.slice(dot + 1).toLowerCase());
+      },
+    };
+  }
+
+  // BOM kept in the text (the parser records it), so decode -> encode gives the same bytes back.
+  function decodeText(bytes) {
+    return new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes);
+  }
+
   /* ---- reading ---- */
 
   async function walk(dirHandle, filter, prefix, out, onProgress) {
@@ -63,15 +93,62 @@
 
   async function readEntry(entry) {
     const file = entry.file || (await entry.handle.getFile());
-    const text = await file.text();
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const text = decodeText(bytes);
+    // U+FFFD means the bytes were not valid UTF-8; rewriting the file would lose them.
+    const encodingWarning = text.indexOf('\ufffd') !== -1;
     return {
       path: entry.path,
       handle: entry.handle || null,
       text,
       lastModified: file.lastModified,
-      // U+FFFD means the bytes were not valid UTF-8; rewriting the file would lose them.
-      encodingWarning: text.indexOf('\ufffd') !== -1,
+      encodingWarning,
+      // Only kept when the text cannot reproduce the file, so backups stay byte-exact.
+      bytes: encodingWarning ? bytes : null,
     };
+  }
+
+  async function readBytes(handle) {
+    return new Uint8Array(await (await handle.getFile()).arrayBuffer());
+  }
+
+  // One file by path under root: { handle, bytes, lastModified }, or null if it is not there.
+  async function readPath(root, path) {
+    try {
+      const parts = path.split('/');
+      const name = parts.pop();
+      const dir = await resolveDir(root, parts, false);
+      const handle = await dir.getFileHandle(name);
+      const file = await handle.getFile();
+      return { handle, bytes: new Uint8Array(await file.arrayBuffer()), lastModified: file.lastModified };
+    } catch (e) { return null; }
+  }
+
+  // Every file under root that passes the filter, as raw bytes: [{ path, bytes }].
+  async function readTree(root, filter, onProgress) {
+    const found = await walk(root, filter, '', [], onProgress);
+    const out = [], failed = [];
+    let done = 0;
+    for (const f of found) {
+      try { out.push({ path: f.path, bytes: await readBytes(f.handle) }); }
+      catch (e) { failed.push({ path: f.path, error: e }); }
+      if (onProgress && (++done % 25 === 0 || done === found.length)) onProgress({ phase: 'read', done, total: found.length });
+    }
+    return { files: out, failed };
+  }
+
+  // Plain files directly inside root/<dirPath>: [{ name, handle, size, lastModified }]. Empty if the folder is missing.
+  async function listDir(root, dirPath) {
+    const out = [];
+    try {
+      const dir = await resolveDir(root, dirPath.split('/').filter(Boolean), false);
+      for await (const [name, handle] of dir.entries()) {
+        if (handle.kind !== 'file') continue;
+        const file = await handle.getFile();
+        out.push({ name, handle, size: file.size, lastModified: file.lastModified });
+      }
+    } catch (e) { /* no such folder yet */ }
+    return out;
   }
 
   async function readAll(entries, onProgress) {
@@ -155,6 +232,7 @@
     return dir;
   }
 
+  // data: a string, a Blob or bytes.
   async function writeFile(root, path, text) {
     const parts = path.split('/');
     const name = parts.pop();
@@ -230,8 +308,9 @@
     return (crc ^ 0xffffffff) >>> 0;
   }
 
-  // entries: [{ path, text }] -> Blob
+  // entries: [{ path, text }] or [{ path, bytes }] -> Blob
   function makeZip(entries) {
+    if (entries.length > 65535) throw new Error('Too many files for one .zip (' + entries.length + ').');
     const enc = new TextEncoder();
     const now = new Date();
     const time = (now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1);
@@ -240,7 +319,7 @@
     let offset = 0;
     for (const e of entries) {
       const name = enc.encode(e.path);
-      const data = enc.encode(e.text);
+      const data = e.bytes || enc.encode(e.text);
       const crc = crc32(data);
       const local = new DataView(new ArrayBuffer(30));
       local.setUint32(0, 0x04034b50, true);
@@ -282,6 +361,68 @@
     return new Blob(chunks.concat(central, [new Uint8Array(end.buffer)]), { type: 'application/zip' });
   }
 
+  /* A zip entry name as a safe relative path, or null if it tries to leave the folder
+   * (absolute paths, drive letters, ".." segments). */
+  function safeZipPath(name) {
+    const parts = String(name).replace(/\\/g, '/').split('/').filter((p) => p !== '' && p !== '.');
+    if (!parts.length || /^[a-zA-Z]:/.test(name) || parts.some((p) => p === '..' || p.indexOf(':') !== -1)) return null;
+    return parts.join('/');
+  }
+
+  async function inflateRaw(bytes) {
+    if (typeof DecompressionStream !== 'function') throw new Error('This browser cannot read compressed .zip files.');
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+  }
+
+  /* Reads a .zip (stored or deflated entries; no zip64, no encryption).
+   * Returns { files: [{ path, bytes }], rejected: [names with unsafe paths] }. */
+  async function readZip(blob) {
+    const buf = new Uint8Array(await blob.arrayBuffer());
+    const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    let eocd = -1;
+    for (let i = buf.length - 22; i >= Math.max(0, buf.length - 22 - 65535); i--) {
+      if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+    }
+    if (eocd < 0) throw new Error('That is not a .zip file.');
+    const count = dv.getUint16(eocd + 10, true);
+    let p = dv.getUint32(eocd + 16, true);
+    if (count === 0xffff || p === 0xffffffff) throw new Error('Zip64 archives are not supported.');
+    const names = new TextDecoder('utf-8');
+    const files = [], rejected = [];
+    try {
+      for (let n = 0; n < count; n++) {
+        if (dv.getUint32(p, true) !== 0x02014b50) throw new RangeError('bad central directory');
+        const flags = dv.getUint16(p + 8, true);
+        const method = dv.getUint16(p + 10, true);
+        const crc = dv.getUint32(p + 16, true);
+        const csize = dv.getUint32(p + 20, true);
+        const nlen = dv.getUint16(p + 28, true), xlen = dv.getUint16(p + 30, true), clen = dv.getUint16(p + 32, true);
+        const local = dv.getUint32(p + 42, true);
+        const name = names.decode(buf.subarray(p + 46, p + 46 + nlen));
+        p += 46 + nlen + xlen + clen;
+        if (/[\\/]$/.test(name)) continue; // a folder entry
+        const path = safeZipPath(name);
+        if (!path) { rejected.push(name); continue; }
+        if (flags & 1) throw new Error('Encrypted .zip files are not supported.');
+        if (dv.getUint32(local, true) !== 0x04034b50) throw new RangeError('bad local header');
+        const start = local + 30 + dv.getUint16(local + 26, true) + dv.getUint16(local + 28, true);
+        if (start + csize > buf.length) throw new RangeError('truncated');
+        const raw = buf.subarray(start, start + csize);
+        let bytes;
+        if (method === 0) bytes = raw;
+        else if (method === 8) bytes = await inflateRaw(raw);
+        else throw new Error('"' + name + '" uses a compression method this editor cannot read.');
+        if (crc32(bytes) !== crc) throw new Error('"' + name + '" is damaged (checksum mismatch).');
+        files.push({ path, bytes });
+      }
+    } catch (e) {
+      if (e instanceof RangeError) throw new Error('The .zip file is damaged or incomplete.');
+      throw e;
+    }
+    return { files, rejected };
+  }
+
   function download(blob, filename) {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -294,9 +435,9 @@
 
   RA.fsio = {
     canPickDirectory: typeof globalThis.showDirectoryPicker === 'function',
-    OPTIONAL, DEFAULT_OPTIONS, makeFilter,
-    scanDirectory, scanFileList, scanDropEntries,
+    OPTIONAL, DEFAULT_OPTIONS, BACKUP_DIR, makeFilter, makeBackupFilter, isEditableName, decodeText,
+    scanDirectory, scanFileList, scanDropEntries, readBytes, readPath, readTree, listDir,
     ensurePermission, writeFile, removeFile, statFile,
-    kvGet, kvSet, makeZip, crc32, download,
+    kvGet, kvSet, makeZip, readZip, safeZipPath, crc32, download,
   };
 })();

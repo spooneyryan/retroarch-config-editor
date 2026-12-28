@@ -3,15 +3,14 @@
 const path = require('path');
 const assert = require('assert');
 
-for (const f of ['parser', 'schema', 'store', 'fsio', 'batch']) require(path.join(__dirname, '..', 'js', f + '.js'));
-const { cfg, store, batch, schema, diff, fsio } = globalThis.RA;
+for (const f of ['parser', 'schema', 'store', 'fsio', 'batch', 'backup']) require(path.join(__dirname, '..', 'js', f + '.js'));
+const { cfg, store, batch, schema, diff, fsio, backup } = globalThis.RA;
 
 let passed = 0;
 const failures = [];
-function test(name, fn) {
-  try { fn(); passed++; }
-  catch (e) { failures.push(name + '\n    ' + String(e.message).split('\n').join('\n    ')); }
-}
+// Tests share one global store, so they are queued and run strictly one after another.
+const queue = [];
+function test(name, fn) { queue.push({ name, fn }); }
 const roundTrip = (text) => cfg.serialize(cfg.parse(text));
 
 /* ---------------------------------------------------------------- parser */
@@ -246,6 +245,141 @@ test('scan filter skips heavy folders and honours options', () => {
   assert.strictEqual(fsio.makeFilter({ cheats: true }).path('cheats/Nintendo/game.cht'), true);
 });
 
-console.log(passed + ' passed, ' + failures.length + ' failed');
-for (const f of failures) console.log('\nFAIL: ' + f);
-process.exit(failures.length ? 1 : 0);
+/* ---------------------------------------------------------------- backup & restore */
+const bytesOf = (t) => new TextEncoder().encode(t);
+
+test('zip round trip keeps paths, text and raw bytes', async () => {
+  const raw = Uint8Array.of(0xef, 0xbb, 0xbf, 0x61, 0x20, 0x3d, 0x20, 0xff, 0x0d, 0x0a); // BOM + invalid UTF-8
+  const zip = fsio.makeZip([
+    { path: 'retroarch.cfg', text: 'a = "1"\r\n' },
+    { path: 'config/Snes9x/Pok\u00e9mon (USA).cfg', text: '' },
+    { path: 'config/raw.cfg', bytes: raw },
+  ]);
+  const res = await fsio.readZip(zip);
+  assert.deepStrictEqual(res.files.map((f) => f.path), ['retroarch.cfg', 'config/Snes9x/Pok\u00e9mon (USA).cfg', 'config/raw.cfg']);
+  assert.strictEqual(fsio.decodeText(res.files[0].bytes), 'a = "1"\r\n');
+  assert.strictEqual(res.files[1].bytes.length, 0);
+  assert.deepStrictEqual(Array.from(res.files[2].bytes), Array.from(raw));
+  assert.deepStrictEqual(res.rejected, []);
+});
+
+test('readZip reads deflated zips made by other tools', async () => {
+  const zlib = require('zlib');
+  const name = bytesOf('RetroArch/retroarch.cfg');
+  const data = bytesOf('video_vsync = "true"\n'.repeat(40));
+  const packed = new Uint8Array(zlib.deflateRawSync(data));
+  const local = new DataView(new ArrayBuffer(30));
+  local.setUint32(0, 0x04034b50, true); local.setUint16(8, 8, true);
+  local.setUint32(14, fsio.crc32(data), true); local.setUint32(18, packed.length, true); local.setUint32(22, data.length, true);
+  local.setUint16(26, name.length, true);
+  const cd = new DataView(new ArrayBuffer(46));
+  cd.setUint32(0, 0x02014b50, true); cd.setUint16(10, 8, true);
+  cd.setUint32(16, fsio.crc32(data), true); cd.setUint32(20, packed.length, true); cd.setUint32(24, data.length, true);
+  cd.setUint16(28, name.length, true);
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true); end.setUint16(8, 1, true); end.setUint16(10, 1, true);
+  end.setUint32(12, 46 + name.length, true); end.setUint32(16, 30 + name.length + packed.length, true);
+  const res = await fsio.readZip(new Blob([local.buffer, name, packed, cd.buffer, name, end.buffer]));
+  assert.strictEqual(res.files.length, 1);
+  assert.strictEqual(res.files[0].path, 'RetroArch/retroarch.cfg');
+  assert.strictEqual(fsio.decodeText(res.files[0].bytes), 'video_vsync = "true"\n'.repeat(40));
+});
+
+test('readZip rejects non-zips and catches corruption', async () => {
+  await assert.rejects(fsio.readZip(new Blob(['just some text, long enough to scan for a header'])), /not a \.zip/);
+  const good = new Uint8Array(await fsio.makeZip([{ path: 'a.cfg', text: 'x = "1"\n' }]).arrayBuffer());
+  good[30 + 5 + 1] ^= 0xff; // flip a data byte: the checksum no longer matches
+  await assert.rejects(fsio.readZip(new Blob([good])), /damaged/);
+});
+
+test('zip paths that try to leave the folder are refused', () => {
+  assert.strictEqual(fsio.safeZipPath('config/Snes9x/Snes9x.cfg'), 'config/Snes9x/Snes9x.cfg');
+  assert.strictEqual(fsio.safeZipPath('config\\\\Snes9x\\\\Snes9x.cfg'.replace(/\\\\/g, '\\')), 'config/Snes9x/Snes9x.cfg');
+  assert.strictEqual(fsio.safeZipPath('./retroarch.cfg'), 'retroarch.cfg');
+  assert.strictEqual(fsio.safeZipPath('/retroarch.cfg'), 'retroarch.cfg');
+  assert.strictEqual(fsio.safeZipPath('../retroarch.cfg'), null);
+  assert.strictEqual(fsio.safeZipPath('config/../../x.cfg'), null);
+  assert.strictEqual(fsio.safeZipPath('C:/Windows/x.cfg'), null);
+  assert.strictEqual(fsio.safeZipPath(''), null);
+});
+
+test('backup filter widens the scan but still skips heavy folders', () => {
+  const f = fsio.makeBackupFilter();
+  const ok = (p) => { const parts = p.split('/'); return parts.slice(0, -1).every(f.dir) && f.file(parts[parts.length - 1]); };
+  assert.strictEqual(ok('retroarch.cfg'), true);
+  assert.strictEqual(ok('autoconfig/xinput/pad.cfg'), true);
+  assert.strictEqual(ok('playlists/Nintendo - SNES.lpl'), true);
+  assert.strictEqual(ok('content_history.lpl'), true);
+  assert.strictEqual(ok('cheats/Nintendo/game.cht'), true);
+  assert.strictEqual(ok('shaders_slang/crt/crt-royale.slangp'), false);
+  assert.strictEqual(ok('thumbnails/x/y.cfg'), false);
+  assert.strictEqual(ok('editor-backups/retroarch-backup.zip'), false);
+  assert.strictEqual(fsio.makeFilter({ everything: true }).path('saves/game.srm'), false);
+});
+
+test('backup entries are the loaded originals, not the edits, and skip new files', async () => {
+  store.load([{ path: 'retroarch.cfg', text: 'a = "1"\nb = "2"\n' }, { path: 'config/X/X.cfg', text: 'a = "9"\n' }], 'list', null, 't');
+  const main = store.byPath('retroarch.cfg');
+  store.transact('edit', (tx) => { tx.touch(main); cfg.set(main.doc, 'a', '5'); });
+  store.createFile('config/X/New.cfg', 'n = "1"\n');
+  const all = await backup.entriesFor(store.files);
+  assert.deepStrictEqual(all.map((e) => e.path).sort(), ['config/X/X.cfg', 'retroarch.cfg']);
+  assert.strictEqual(fsio.decodeText(all.find((e) => e.path === 'retroarch.cfg').bytes), 'a = "1"\nb = "2"\n');
+  const changed = await backup.entriesFor(store.dirtyFiles());
+  assert.deepStrictEqual(changed.map((e) => e.path), ['retroarch.cfg']);
+});
+
+test('restore stages differing files, recreates missing ones, and is undoable', async () => {
+  store.load([
+    { path: 'retroarch.cfg', text: 'a = "1"\nb = "2"\n' },
+    { path: 'config/X/X.cfg', text: 'a = "9"\n' },
+  ], 'list', null, 't');
+  const plan = await backup.plan([
+    { path: 'retroarch.cfg', bytes: bytesOf('# old\na = "0"\n') },
+    { path: 'config/X/X.cfg', bytes: bytesOf('a = "9"\n') },
+    { path: 'config/X/Gone.cfg', bytes: bytesOf('g = "1"\n') },
+    { path: 'playlists/SNES.lpl', bytes: bytesOf('{}') },
+  ]);
+  assert.strictEqual(plan.total, 4);
+  assert.deepStrictEqual(plan.change.map((c) => c.path), ['retroarch.cfg']);
+  assert.deepStrictEqual(plan.create.map((c) => c.path), ['config/X/Gone.cfg']);
+  assert.strictEqual(plan.same, 1);
+  assert.deepStrictEqual(plan.unsupported, ['playlists/SNES.lpl']);
+  assert.strictEqual(backup.apply(plan), 2);
+  assert.strictEqual(store.byPath('retroarch.cfg').text, '# old\na = "0"\n');
+  assert.strictEqual(store.byPath('retroarch.cfg').dirty, true);
+  assert.strictEqual(store.byPath('config/X/Gone.cfg').isNew, true);
+  assert.strictEqual(store.byPath('config/X/X.cfg').dirty, false);
+  store.undo();
+  assert.strictEqual(store.byPath('retroarch.cfg').text, 'a = "1"\nb = "2"\n');
+  assert.strictEqual(store.byPath('retroarch.cfg').dirty, false);
+});
+
+test('restore un-deletes a file and drops a wrapping top-level folder', async () => {
+  store.load([{ path: 'retroarch.cfg', text: 'a = "1"\n' }, { path: 'config/X/X.cfg', text: 'a = "9"\n' }], 'list', null, 't');
+  const x = store.byPath('config/X/X.cfg');
+  store.transact('delete', (tx) => { tx.touch(x); x.deleted = true; });
+  const plan = await backup.plan([
+    { path: 'RetroArch-Win64/retroarch.cfg', bytes: bytesOf('a = "1"\n') },
+    { path: 'RetroArch-Win64/config/X/X.cfg', bytes: bytesOf('a = "9"\n') },
+  ]);
+  assert.deepStrictEqual(plan.change.map((c) => c.path), ['config/X/X.cfg']);
+  assert.strictEqual(plan.same, 1);
+  backup.apply(plan);
+  assert.strictEqual(x.deleted, false);
+  assert.strictEqual(x.dirty, false);
+});
+
+test('backup file names sort by time', () => {
+  assert.strictEqual(backup.zipName('backup', new Date(2026, 11, 27, 9, 5, 3)), 'retroarch-backup-20261227-090503.zip');
+});
+
+(async () => {
+  for (const t of queue) {
+    try { await t.fn(); passed++; }
+    catch (e) { failures.push(t.name + '\n    ' + String(e.message).split('\n').join('\n    ')); }
+  }
+  console.log(passed + ' passed, ' + failures.length + ' failed');
+  for (const f of failures) console.log('\nFAIL: ' + f);
+  process.exit(failures.length ? 1 : 0);
+})();

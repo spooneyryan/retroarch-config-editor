@@ -58,6 +58,7 @@
     jump: 'M7 17 17 7 M9 7h8v8',
     check: 'm5 12 5 5 9-10',
     upload: 'M12 15V3 M7 8l5-5 5 5 M5 21h14',
+    archive: 'M3 4h18v5H3z M5 9v11h14V9 M10 13h4',
   };
   function icon(name) {
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
