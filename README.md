@@ -51,6 +51,7 @@ and open <http://localhost:8765>. Add `?demo` to the address to jump straight in
 | Browser | Open a folder | Save |
 | --- | --- | --- |
 | Chrome, Edge, other Chromium (desktop) | "Open folder": real read/write access | Written back in place |
+| Chrome on Android (recent versions) | "Open folder", for folders Android lets you pick | Written back in place |
 | Firefox, Safari | "Import folder": read-only | Changed files download as a `.zip` to extract over the originals |
 
 Chromium browsers refuse to open some system locations for writing, for example `AppData` and `Program Files`
@@ -62,6 +63,40 @@ use **Import folder** instead: everything works the same, and saving gives you a
 Close RetroArch first. With *Save configuration on quit* enabled it rewrites `retroarch.cfg` when it exits,
 which would undo edits made while it was running. The editor warns you if a file changed on disk after it
 was loaded.
+
+## Android devices
+
+Two things get in the way of editing an Android device's RetroArch configs:
+
+- Plugged into a computer, the device appears in the file manager over MTP. It has no drive letter, so a
+  browser's folder picker cannot see it.
+- On the device itself, Chrome can open `RetroArch/config` (core options, remaps, overrides), but
+  `retroarch.cfg` lives in `Android/data/<package>/files`, which Android hides from every folder picker.
+
+`tools/android-sync.js` works around both. It copies the configs to a folder on your computer over adb,
+and sends back the files you change. It needs [Node](https://nodejs.org), adb (Android platform-tools) and
+USB debugging turned on in the device's developer options.
+
+```
+node tools/android-sync.js pull   my-device    # device -> folder
+# "Open folder" on my-device in the editor, edit, save
+node tools/android-sync.js status my-device    # what you changed
+node tools/android-sync.js push   my-device    # changed files -> device
+```
+
+The folder gets `retroarch.cfg` and a `config/` folder, wherever the two sit on the device. The config
+folder is the one named by `rgui_config_directory` in `retroarch.cfg`; `--main` and `--config` override
+both places.
+
+`push` is careful about what it overwrites:
+
+- It refuses while RetroArch is running on the device, because RetroArch rewrites its settings when it closes.
+- It skips a file that changed on the device since the pull, and says so. `pull` takes the device's version;
+  `push --force` overwrites it.
+- It keeps the version each file replaced in `.android-sync/previous/` inside the folder.
+- It never deletes anything on the device. A file you delete in the folder stays there.
+
+`pull` in turn refuses to overwrite changes in the folder that have not been pushed.
 
 ## Task pages
 
@@ -138,6 +173,7 @@ js/view-*.js        Editor, Tasks, Search, Compare, Batch, Changes
 js/backup.js        backup and restore
 js/app.js           open / save flows, top bar, shortcuts
 js/demo.js          sample data for "Try the demo"
+tools/android-sync.js   pull and push an Android device's configs over adb (Node, not part of the site)
 tests/run.js        logic tests: node tests/run.js
 ```
 

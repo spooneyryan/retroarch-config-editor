@@ -1,4 +1,4 @@
-/* Logic tests for the parser, store and batch engine. Run with: node tests/run.js */
+/* Logic tests for the parser, store, batch engine and the Android sync tool. Run with: node tests/run.js */
 'use strict';
 const path = require('path');
 const assert = require('assert');
@@ -518,6 +518,76 @@ test('without browser storage, pages still work for the session', () => {
   assert.strictEqual(pages.save(), false);
   assert.strictEqual(pages.get(page.id), page);
   pages._reset();
+});
+
+/* ----------------------------------------------------------- android sync */
+const sync = require(path.join(__dirname, '..', 'tools', 'android-sync.js'));
+
+test('android sync: quotes names for the device shell', () => {
+  assert.strictEqual(sync.sh('/sdcard/RetroArch/config'), "'/sdcard/RetroArch/config'");
+  assert.strictEqual(sync.sh("Bob's Game (USA) [!].cfg"), "'Bob'\\''s Game (USA) [!].cfg'");
+  assert.strictEqual(sync.sh('a; rm -rf $HOME `x`'), "'a; rm -rf $HOME `x`'");
+});
+
+test('android sync: reads the adb device list', () => {
+  const text = 'List of devices attached\r\nABC123\tdevice\r\nemulator-5554\toffline\nXYZ\tunauthorized\n\n';
+  assert.deepStrictEqual(sync.parseDevices(text), [
+    { serial: 'ABC123', state: 'device' }, { serial: 'emulator-5554', state: 'offline' }, { serial: 'XYZ', state: 'unauthorized' }]);
+  assert.deepStrictEqual(sync.parseDevices('List of devices attached\n\n'), []);
+  assert.deepStrictEqual(sync.parseDevices('* daemon started successfully\nList of devices attached\nA1 device product:x model:y\n'), []);
+});
+
+test('android sync: finds folder settings in retroarch.cfg', () => {
+  const text = 'video_vsync = "true"\r\nrgui_config_directory = "/storage/emulated/0/RetroArch/config"\r\n' +
+    'input_remapping_directory = default\nxrgui_config_directory = "/wrong"\nempty_one = ""\n';
+  assert.strictEqual(sync.readSetting(text, 'rgui_config_directory'), '/storage/emulated/0/RetroArch/config');
+  assert.strictEqual(sync.readSetting(text, 'input_remapping_directory'), 'default');
+  assert.strictEqual(sync.readSetting(text, 'empty_one'), '');
+  assert.strictEqual(sync.readSetting(text, 'not_there'), '');
+  assert.strictEqual(sync.usableDir('default'), false);
+  assert.strictEqual(sync.usableDir(''), false);
+  assert.strictEqual(sync.usableDir(':/config'), false);
+  assert.strictEqual(sync.usableDir('/sdcard/RetroArch/config'), true);
+});
+
+test('android sync: /sdcard and /storage/emulated/0 are the same place', () => {
+  assert.strictEqual(sync.isInside('/sdcard/RetroArch/config/remaps', '/storage/emulated/0/RetroArch/config/'), true);
+  assert.strictEqual(sync.isInside('/storage/emulated/0/RetroArch/config', '/sdcard/RetroArch/config'), true);
+  assert.strictEqual(sync.isInside('/storage/emulated/0/RetroArch/config-old', '/sdcard/RetroArch/config'), false);
+  assert.strictEqual(sync.isInside('/storage/0123-4567/remaps', '/sdcard/RetroArch/config'), false);
+});
+
+test('android sync: works out what changed since the pull', () => {
+  const recorded = { 'retroarch.cfg': { sha256: 'a' }, 'config/x.opt': { sha256: 'b' }, 'config/gone.rmp': { sha256: 'c' } };
+  const local = { 'retroarch.cfg': 'a2', 'config/x.opt': 'b', 'config/New/new.cfg': 'd' };
+  assert.deepStrictEqual(sync.compare(recorded, local),
+    { changed: ['retroarch.cfg'], added: ['config/New/new.cfg'], deleted: ['config/gone.rmp'] });
+  assert.deepStrictEqual(sync.compare({}, {}), { changed: [], added: [], deleted: [] });
+});
+
+test('android sync: maps a local file to its place on the device', () => {
+  const mounts = [{ local: 'retroarch.cfg', device: '/sdcard/Android/data/pkg/files/retroarch.cfg', file: true },
+    { local: 'config', device: '/sdcard/RetroArch/config' }];
+  assert.strictEqual(sync.devicePath(mounts, 'retroarch.cfg'), '/sdcard/Android/data/pkg/files/retroarch.cfg');
+  assert.strictEqual(sync.devicePath(mounts, 'config/Snes9x/Snes9x.cfg'), '/sdcard/RetroArch/config/Snes9x/Snes9x.cfg');
+  assert.strictEqual(sync.devicePath(mounts, 'configs/x.cfg'), null);
+  assert.strictEqual(sync.devicePath(mounts, 'notes.txt'), null);
+  assert.strictEqual(sync.isPrivate('config/editor-backups/2026/retroarch.cfg'), true);
+  assert.strictEqual(sync.isPrivate('.android-sync/manifest.json'), true);
+  assert.strictEqual(sync.isPrivate('config/Snes9x/Snes9x.cfg'), false);
+});
+
+test('android sync: skips names Windows cannot store, and reads its arguments', () => {
+  assert.strictEqual(sync.storable('config/Core/Game: Subtitle.cfg', 'win32'), false);
+  assert.strictEqual(sync.storable('config/Core/What?.cfg', 'win32'), false);
+  assert.strictEqual(sync.storable('config/Core/Game (USA).cfg', 'win32'), true);
+  assert.strictEqual(sync.storable('config/Core/Game: Subtitle.cfg', 'linux'), true);
+  const o = sync.parseArgs(['push', 'my folder', '--force', '--serial', 'ABC']);
+  assert.deepStrictEqual([o.command, o.folder, o.force, o.serial], ['push', 'my folder', true, 'ABC']);
+  assert.strictEqual(sync.parseArgs(['pull']).folder, 'retroarch-android');
+  assert.strictEqual(sync.parseArgs([]).command, 'help');
+  assert.throws(() => sync.parseArgs(['pull', '--serial']), /needs a value/);
+  assert.throws(() => sync.parseArgs(['pull', '--nope']), /Unknown option/);
 });
 
 (async () => {
