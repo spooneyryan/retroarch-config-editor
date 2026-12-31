@@ -461,7 +461,7 @@ ul.plain { margin: 8px 0; padding-left: 18px; font-family: var(--mono); font-siz
 @keyframes toast-in { from { transform: translateY(8px); opacity: 0; } }
 
 #busy { position: fixed; inset: 0; z-index: 70; display: grid; place-items: center; background: rgba(5, 7, 10, 0.55); }
-.busy-box { display: flex; align-items: center; gap: 12px; padding: 14px 20px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow); }
+.busy-box { display: flex; align-items: center; gap: 12px; max-width: min(520px, 90vw); padding: 14px 20px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow); }
 .spinner { width: 16px; height: 16px; border-radius: 50%; border: 2px solid var(--line); border-top-color: var(--accent); animation: spin 0.7s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 

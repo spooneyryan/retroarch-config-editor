@@ -3,7 +3,7 @@
 const path = require('path');
 const assert = require('assert');
 
-for (const f of ['parser', 'schema', 'store', 'pages', 'fsio', 'batch', 'backup']) require(path.join(__dirname, '..', 'js', f + '.js'));
+for (const f of ['parser', 'schema', 'store', 'pages', 'fsio', 'batch', 'backup', 'adb']) require(path.join(__dirname, '..', 'js', f + '.js'));
 const { cfg, store, batch, schema, diff, fsio, backup, pages } = globalThis.RA;
 
 let passed = 0;
@@ -588,6 +588,289 @@ test('android sync: skips names Windows cannot store, and reads its arguments', 
   assert.strictEqual(sync.parseArgs([]).command, 'help');
   assert.throws(() => sync.parseArgs(['pull', '--serial']), /needs a value/);
   assert.throws(() => sync.parseArgs(['pull', '--nope']), /Unknown option/);
+});
+
+/* ------------------------------------------------------- device over USB */
+const FakeAdbd = require('./fake-adbd.js');
+const adb = globalThis.RA.adb;
+const nodeCrypto = require('crypto');
+let adbKey = null; // one key for the whole run: generating RSA keys is slow
+async function testKey() { return adbKey || (adbKey = await adb._.generateKey()); }
+async function plugIn(fake, opts) {
+  const dev = await adb.connect(fake.usb, Object.assign({ key: await testKey() }, opts || {}));
+  return { dev, root: await adb.openRetroArch(dev) };
+}
+const MAIN = '/storage/emulated/0/Android/data/com.retroarch.aarch64/files/retroarch.cfg';
+const RDIR = '/storage/emulated/0/RetroArch';
+
+test('adb: packet headers round trip and bad ones are rejected', () => {
+  const data = new TextEncoder().encode('host::\0');
+  const h = adb._.packHeader(0x4e584e43, 0x01000001, 4096, data);
+  assert.strictEqual(h.length, 24);
+  assert.deepStrictEqual(adb._.unpackHeader(h), { cmd: 0x4e584e43, arg0: 0x01000001, arg1: 4096, length: 7 });
+  assert.strictEqual(new DataView(h.buffer).getUint32(16, true), adb._.checksum(data));
+  const bad = h.slice(); bad[20] ^= 1;
+  assert.strictEqual(adb._.unpackHeader(bad), null);
+  assert.strictEqual(adb._.unpackHeader(h.subarray(0, 23)), null);
+  assert.strictEqual(adb._.unpackHeader(new Uint8Array(0)), null);
+});
+
+test('adb: signs the way adb does, and writes the public key in Android\'s layout', async () => {
+  const pair = await nodeCrypto.webcrypto.subtle.generateKey(
+    { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-1' }, true, ['sign', 'verify']);
+  const jwk = await nodeCrypto.webcrypto.subtle.exportKey('jwk', pair.privateKey);
+  const key = { n: jwk.n, e: jwk.e, d: jwk.d };
+  const priv = nodeCrypto.createPrivateKey({ key: jwk, format: 'jwk' });
+
+  // adb treats the 20-byte token as a SHA-1 digest and signs it with PKCS#1 v1.5.
+  const token = nodeCrypto.randomBytes(20);
+  const digestInfo = Buffer.from('3021300906052b0e03021a05000414', 'hex');
+  const want = nodeCrypto.privateEncrypt({ key: priv, padding: nodeCrypto.constants.RSA_PKCS1_PADDING }, Buffer.concat([digestInfo, token]));
+  assert.strictEqual(Buffer.from(adb._.signToken(key, new Uint8Array(token))).toString('hex'), want.toString('hex'));
+
+  const mine = Buffer.from(adb._.publicKeyBlob(key, 'me@here')).toString('latin1');
+  assert.ok(mine.endsWith(' me@here\0'));
+  assert.strictEqual(Buffer.from(mine.split(' ')[0], 'base64').length, 524);
+
+  // Where adb is installed, compare with the key adb itself derives from the same private key.
+  let adbPath = null;
+  try { adbPath = sync.findAdb(); } catch (e) { /* not installed: the layout check above still ran */ }
+  if (adbPath) {
+    const dir = require('fs').mkdtempSync(path.join(require('os').tmpdir(), 'ra-key-'));
+    try {
+      const pem = path.join(dir, 'key.pem');
+      require('fs').writeFileSync(pem, priv.export({ type: 'pkcs8', format: 'pem' }));
+      const out = require('child_process').execFileSync(adbPath, ['pubkey', pem], { encoding: 'utf8' });
+      assert.strictEqual(mine.split(' ')[0], out.trim().split(/\s+/)[0]);
+    } finally { require('fs').rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
+test('adb: a new key is offered once; after that the device knows this browser', async () => {
+  const fake = FakeAdbd.handheld();
+  let asked = 0;
+  const first = await adb.connect(fake.usb, { key: await testKey(), onAuthorize: () => asked++ });
+  assert.strictEqual(asked, 1);
+  assert.deepStrictEqual(fake.offered, ['retroarch-config-editor@browser']);
+  assert.strictEqual(fake.badKeyBlobs, 0);
+  assert.strictEqual(first.model, 'AIR X');
+  assert.strictEqual(first.serial, 'FAKE0001');
+  assert.strictEqual(fake.usb.claimed, 1, 'the debugging interface, not the MTP one');
+  await first.close();
+  assert.strictEqual(fake.usb.opened, false);
+
+  fake.replug();
+  const second = await adb.connect(fake.usb, { key: await testKey(), onAuthorize: () => asked++ });
+  assert.strictEqual(asked, 1, 'no second prompt');
+  assert.strictEqual(fake.offered.length, 1);
+  await second.close();
+  assert.deepStrictEqual(fake.log.errors, []);
+});
+
+test('adb: says so when another program holds the connection, and a refused prompt can be cancelled', async () => {
+  const held = FakeAdbd.handheld({ busy: true });
+  await assert.rejects(adb.connect(held.usb, { key: await testKey() }), (e) => e.code === 'busy' && /adb kill-server/.test(e.message));
+  assert.strictEqual(held.usb.opened, false);
+
+  const none = FakeAdbd.handheld();
+  none.usb.configurations[0].interfaces.pop();
+  await assert.rejects(adb.connect(none.usb, { key: await testKey() }), (e) => e.code === 'no-interface');
+
+  const stubborn = FakeAdbd.handheld({ acceptNewKeys: false });
+  let transport = null, asked = false;
+  const pending = adb.connect(stubborn.usb, { key: await testKey(), onTransport: (t) => { transport = t; }, onAuthorize: () => { asked = true; } });
+  for (let i = 0; i < 50 && !asked; i++) await new Promise((r) => setTimeout(r, 5));
+  assert.ok(asked, 'waiting on the device\'s prompt');
+  await transport.close();
+  await assert.rejects(pending, (e) => e.code === 'handshake');
+});
+
+test('adb: the device opens like a RetroArch folder', async () => {
+  const fake = FakeAdbd.handheld();
+  const { dev, root } = await plugIn(fake);
+  assert.strictEqual(dev.pkg, 'com.retroarch.aarch64');
+  assert.deepStrictEqual(dev.places, { main: MAIN, config: RDIR + '/config', base: RDIR });
+  assert.strictEqual(root.kind, 'directory');
+  assert.strictEqual(root.name, 'AIR X');
+  const top = [];
+  for await (const [name, h] of root.entries()) top.push(name + (h.kind === 'directory' ? '/' : ''));
+  assert.deepStrictEqual(top.sort(), ['config/', 'retroarch.cfg', 'saves/', 'system/']);
+
+  const res = await fsio.scanDirectory(root, fsio.DEFAULT_OPTIONS);
+  assert.deepStrictEqual(res.failed, []);
+  assert.deepStrictEqual(res.files.map((f) => f.path).sort(), [
+    "config/mGBA/Bob's Game (USA) [!].cfg", 'config/Snes9x/Snes9x.opt', 'config/global.slangp', 'config/mGBA/mGBA.opt',
+    'config/remaps/Snes9x/Snes9x.rmp', 'retroarch.cfg'].sort());
+  const main = res.files.find((f) => f.path === 'retroarch.cfg');
+  assert.ok(main.text.startsWith('video_vsync = "true"'), 'the real one from Android/data, not the stale copy beside config/');
+  assert.strictEqual(main.lastModified, fake.get(MAIN).mtime * 1000);
+
+  store.load(res.files, 'dir', root, 'AIR X');
+  assert.strictEqual(store.mainFile().path, 'retroarch.cfg');
+  assert.strictEqual(store.byPath('config/Snes9x/Snes9x.opt').kind, 'core-options');
+  assert.strictEqual(store.byPath("config/mGBA/Bob's Game (USA) [!].cfg").kind, 'content-override');
+  assert.strictEqual(store.byPath('config/remaps/Snes9x/Snes9x.rmp').kind, 'remap');
+  store.load([], null, null, '');
+  await dev.close();
+  assert.deepStrictEqual(fake.log.errors, []);
+});
+
+test('adb: saving writes in place, so RetroArch still owns its config', async () => {
+  const fake = FakeAdbd.handheld();
+  const { dev, root } = await plugIn(fake);
+  const before = fake.get(MAIN).mtime;
+  const info = await fsio.writeFile(root, 'retroarch.cfg', 'video_vsync = "false"\n');
+  assert.strictEqual(fake.text(MAIN), 'video_vsync = "false"\n');
+  assert.strictEqual(fake.get(MAIN).owner, 'app', 'not recreated as the shell user');
+  assert.ok(fake.get(MAIN).mtime > before);
+  assert.strictEqual(info.lastModified, fake.get(MAIN).mtime * 1000);
+  assert.strictEqual(fake.get(adb._.TMP_FILE), null, 'scratch file removed');
+  assert.deepStrictEqual(fake.log.sends, [adb._.TMP_FILE], 'never sent straight to the target');
+  assert.strictEqual(await fsio.statFile(info.handle), info.lastModified);
+
+  // A new override in a folder that does not exist yet, with an awkward name.
+  await fsio.writeFile(root, "config/New Core (v2)/It's a Game [!].cfg", 'video_scale_integer = "true"\n');
+  assert.strictEqual(fake.text(RDIR + "/config/New Core (v2)/It's a Game [!].cfg"), 'video_scale_integer = "true"\n');
+  // The .bak copy the editor keeps beside a file, and a deletion.
+  await fsio.writeFile(root, 'config/Snes9x/Snes9x.opt.bak', 'old');
+  assert.strictEqual(fake.text(RDIR + '/config/Snes9x/Snes9x.opt.bak'), 'old');
+  await fsio.removeFile(root, 'config/Snes9x/Snes9x.opt');
+  assert.strictEqual(fake.get(RDIR + '/config/Snes9x/Snes9x.opt'), null);
+  await fsio.writeFile(root, 'retroarch.cfg.bak', 'x');
+  assert.strictEqual(fake.text(RDIR + '/retroarch.cfg.bak'), 'x', 'top-level extras go in the RetroArch folder');
+
+  assert.strictEqual(await fsio.readPath(root, 'config/nope/missing.cfg'), null);
+  await assert.rejects(root.getFileHandle('missing.cfg'), (e) => e.name === 'NotFoundError');
+  await assert.rejects(root.getDirectoryHandle('missing'), (e) => e.name === 'NotFoundError');
+  await assert.rejects(root.getFileHandle('a/b'), TypeError);
+  await dev.close();
+  assert.deepStrictEqual(fake.log.errors, []);
+});
+
+test('adb: backups survive the trip byte for byte, across chunk and packet boundaries', async () => {
+  for (const opts of [{}, { maxPayload: 4096, zlpAfterFull: true }]) {
+    const fake = FakeAdbd.handheld(opts);
+    const { dev, root } = await plugIn(fake);
+    // One size picked so that the whole request exactly fills its last USB packet.
+    const exact = 2048 - 24 - (adb._.TMP_FILE + ',33188').length;
+    for (const size of [0, 1, 511, 512, 1024, exact, 4096, 65536, 65537, 200000]) {
+      const bytes = new Uint8Array(size);
+      for (let i = 0; i < size; i++) bytes[i] = (i * 31 + (i >> 8)) & 0xff;
+      const name = 'editor-backups/backup-' + size + '.zip';
+      await fsio.writeFile(root, name, bytes);
+      assert.deepStrictEqual(Buffer.from(fake.get(RDIR + '/' + name).data), Buffer.from(bytes), 'written, ' + size);
+      const back = await fsio.readPath(root, name);
+      assert.deepStrictEqual(Buffer.from(back.bytes), Buffer.from(bytes), 'read back, ' + size);
+    }
+    const listed = await fsio.listDir(root, 'editor-backups');
+    assert.strictEqual(listed.length, 10);
+    assert.strictEqual(listed.find((f) => f.name === 'backup-200000.zip').size, 200000);
+    assert.ok(fake.log.fullFromHost > 0);
+    assert.strictEqual(fake.log.emptyFromHost, fake.log.fullFromHost, 'an empty transfer after every one that filled its last packet');
+    await dev.close();
+    assert.deepStrictEqual(fake.log.errors, []);
+  }
+});
+
+test('adb: many reads at once come back whole and in order', async () => {
+  const fake = FakeAdbd.handheld({ maxPayload: 4096 });
+  for (let i = 0; i < 40; i++) fake.put(RDIR + '/config/Core ' + i + '/Core ' + i + '.opt', ('key_' + i + ' = "' + 'v'.repeat(i * 300) + '"\n'), 'media');
+  const { dev, root } = await plugIn(fake);
+  const res = await fsio.scanDirectory(root, fsio.DEFAULT_OPTIONS);
+  assert.deepStrictEqual(res.failed, []);
+  assert.strictEqual(res.files.length, 46);
+  for (let i = 0; i < 40; i++) {
+    const f = res.files.find((x) => x.path === 'config/Core ' + i + '/Core ' + i + '.opt');
+    assert.strictEqual(f.text, 'key_' + i + ' = "' + 'v'.repeat(i * 300) + '"\n');
+  }
+  await dev.close();
+  assert.deepStrictEqual(fake.log.errors, []);
+});
+
+test('adb: a refused write is reported, and the connection carries on', async () => {
+  const fake = FakeAdbd.handheld();
+  const { dev, root } = await plugIn(fake);
+  fake.readOnly.add(RDIR + '/config/mGBA/mGBA.opt');
+  await assert.rejects(fsio.writeFile(root, 'config/mGBA/mGBA.opt', 'x = "1"\n'), /would not write .*mGBA\.opt.*Permission denied/);
+  assert.strictEqual(fake.text(RDIR + '/config/mGBA/mGBA.opt'), 'mgba_solar_sensor_level = "0"\n');
+  assert.strictEqual(fake.get(adb._.TMP_FILE), null);
+  // A failed read ends the device's file stream; the next request must open a new one.
+  await assert.rejects(dev.read(RDIR + '/config/none.cfg'), /No such file/);
+  assert.strictEqual(new TextDecoder().decode(await dev.read(MAIN)).split('\n')[0], 'video_vsync = "true"');
+  fake.readOnly.add('/data/local/tmp/.retroarch-config-editor.tmp');
+  await assert.rejects(fsio.writeFile(root, 'retroarch.cfg', 'y = "2"\n'), /Permission denied/);
+  fake.readOnly.clear();
+  await fsio.writeFile(root, 'retroarch.cfg', 'y = "2"\n');
+  assert.strictEqual(fake.text(MAIN), 'y = "2"\n');
+  await dev.close();
+});
+
+test('adb: knows when RetroArch is running, and survives the cable being pulled', async () => {
+  const fake = FakeAdbd.handheld();
+  const { dev, root } = await plugIn(fake);
+  assert.strictEqual(await dev.retroarchRunning(), false);
+  fake.running.add('com.retroarch.aarch64');
+  assert.strictEqual(await dev.retroarchRunning(), true);
+
+  let closed = 0;
+  dev.conn.onclose = () => closed++;
+  fake.unplug();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.strictEqual(closed, 1);
+  assert.strictEqual(dev.connected, false);
+  await assert.rejects(fsio.writeFile(root, 'retroarch.cfg', 'z = "3"\n'), /not connected/);
+  await assert.rejects(dev.retroarchRunning(), /not connected/);
+
+  // Plugged back in: the same folder handles work again, so unsaved edits can still be saved.
+  fake.replug();
+  await adb.connect(fake.usb, { key: await testKey(), into: dev });
+  assert.strictEqual(dev.connected, true);
+  await fsio.writeFile(root, 'retroarch.cfg', 'z = "3"\n');
+  assert.strictEqual(fake.text(MAIN), 'z = "3"\n');
+  await dev.close();
+});
+
+test('adb: copes with other layouts, and with no RetroArch at all', async () => {
+  // Config folder somewhere of its own, remaps elsewhere, and the 32-bit package.
+  const odd = new FakeAdbd();
+  const main = '/storage/emulated/0/Android/data/com.retroarch.ra32/files/retroarch.cfg';
+  odd.put(main, 'rgui_config_directory = "/sdcard/cfgs/"\ninput_remapping_directory = "/storage/0123-4567/remaps"\n');
+  odd.put('/storage/emulated/0/cfgs/Snes9x/Snes9x.cfg', 'a = "1"\n', 'media');
+  odd.put('/storage/0123-4567/remaps/Snes9x/Snes9x.rmp', 'b = "2"\n', 'media');
+  odd.put('/storage/emulated/0/DCIM/photo.cfg', 'never = "listed"\n', 'media');
+  const a = await plugIn(odd);
+  assert.strictEqual(a.dev.pkg, 'com.retroarch.ra32');
+  const res = await fsio.scanDirectory(a.root, fsio.DEFAULT_OPTIONS);
+  assert.deepStrictEqual(res.files.map((f) => f.path).sort(), ['config/Snes9x/Snes9x.cfg', 'remaps/Snes9x/Snes9x.rmp', 'retroarch.cfg']);
+  await fsio.writeFile(a.root, 'config/Snes9x/Snes9x.cfg', 'a = "9"\n');
+  assert.strictEqual(odd.text('/storage/emulated/0/cfgs/Snes9x/Snes9x.cfg'), 'a = "9"\n');
+  await a.dev.close();
+
+  // A config folder at the top of storage must not make the whole of storage the root.
+  const top = new FakeAdbd();
+  top.put('/storage/emulated/0/Android/data/com.retroarch/files/retroarch.cfg', 'rgui_config_directory = "/storage/emulated/0/config"\n');
+  top.put('/storage/emulated/0/config/x.cfg', 'c = "3"\n', 'media');
+  top.put('/storage/emulated/0/DCIM/photo.cfg', 'never = "listed"\n', 'media');
+  const b = await plugIn(top);
+  const names = [];
+  for await (const [name] of b.root.entries()) names.push(name);
+  assert.deepStrictEqual(names.sort(), ['config', 'retroarch.cfg']);
+  await b.dev.close();
+  assert.strictEqual(adb._.isStorageRoot('/sdcard'), true);
+  assert.strictEqual(adb._.isStorageRoot('/storage/0123-4567'), true);
+  assert.strictEqual(adb._.isStorageRoot('/storage/emulated/0/RetroArch'), false);
+
+  // Default folder when the setting is "default"; and no config folder yet.
+  const fresh = new FakeAdbd({ secure: false });
+  fresh.put('/storage/emulated/0/Android/data/com.retroarch/files/retroarch.cfg', 'rgui_config_directory = "default"\n');
+  const c = await plugIn(fresh);
+  assert.deepStrictEqual((await fsio.scanDirectory(c.root, fsio.DEFAULT_OPTIONS)).files.map((f) => f.path), ['retroarch.cfg']);
+  await c.dev.close();
+
+  const empty = new FakeAdbd();
+  const dev = await adb.connect(empty.usb, { key: await testKey() });
+  await assert.rejects(adb.openRetroArch(dev), (e) => e.code === 'no-retroarch');
+  await dev.close();
 });
 
 (async () => {

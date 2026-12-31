@@ -51,6 +51,7 @@ and open <http://localhost:8765>. Add `?demo` to the address to jump straight in
 | Browser | Open a folder | Save |
 | --- | --- | --- |
 | Chrome, Edge, other Chromium (desktop) | "Open folder": real read/write access | Written back in place |
+| Chrome, Edge (desktop), Android device on USB | "Connect Android device": read/write over USB | Written straight to the device |
 | Chrome on Android (recent versions) | "Open folder", for folders Android lets you pick | Written back in place |
 | Firefox, Safari | "Import folder": read-only | Changed files download as a `.zip` to extract over the originals |
 
@@ -73,9 +74,31 @@ Two things get in the way of editing an Android device's RetroArch configs:
 - On the device itself, Chrome can open `RetroArch/config` (core options, remaps, overrides), but
   `retroarch.cfg` lives in `Android/data/<package>/files`, which Android hides from every folder picker.
 
-`tools/android-sync.js` works around both. It copies the configs to a folder on your computer over adb,
-and sends back the files you change. It needs [Node](https://nodejs.org), adb (Android platform-tools) and
-USB debugging turned on in the device's developer options.
+The device's debugging connection (adb) reaches both places. There are two ways to use it. Both need
+**USB debugging** turned on in the device's developer options.
+
+### In the browser: Connect Android device
+
+In Chrome or Edge on a computer, plug the device in and press **Connect Android device** on the start page.
+Pick the device, and the first time, unlock it and allow the "Allow USB debugging?" prompt. Its configs then
+open like any folder: `retroarch.cfg` at the top with `config/` beside it, read/write. Saving, `.bak`
+copies, backups into `editor-backups/` and restore all work on the device directly.
+
+- Only one program can use the debugging connection at a time. If adb is running on the computer (Android
+  Studio starts it, and so does [ES Theme Studio](https://github.com/spooneyryan/EsThemeStudio) when it
+  looks for a device), stop it first with `adb kill-server`, or with **Release** in ES Theme Studio's device
+  dialog.
+- Saving warns you if RetroArch is running on the device, because it rewrites its settings when it closes.
+- If the cable comes out, your unsaved edits stay in the page. Plug it back in and save: the editor offers
+  to reconnect.
+- The editor speaks the adb protocol itself over WebUSB. Nothing is installed, and nothing leaves your
+  computer. The key that identifies this browser to the device is kept in the browser's local storage.
+
+### From the command line: android-sync
+
+`tools/android-sync.js` copies the configs to a folder on your computer and sends back the files you
+change. It needs [Node](https://nodejs.org) and adb (Android platform-tools), and suits browsers without
+WebUSB or anyone who wants a local copy.
 
 ```
 node tools/android-sync.js pull   my-device    # device -> folder
@@ -90,13 +113,16 @@ both places.
 
 `push` is careful about what it overwrites:
 
-- It refuses while RetroArch is running on the device, because RetroArch rewrites its settings when it closes.
+- It refuses while RetroArch is running on the device.
 - It skips a file that changed on the device since the pull, and says so. `pull` takes the device's version;
   `push --force` overwrites it.
 - It keeps the version each file replaced in `.android-sync/previous/` inside the folder.
 - It never deletes anything on the device. A file you delete in the folder stays there.
 
 `pull` in turn refuses to overwrite changes in the folder that have not been pushed.
+
+Both ways write files in place rather than replacing them. A replaced file inside `Android/data` would
+belong to the debugging user, and RetroArch could no longer save over it.
 
 ## Task pages
 
@@ -166,6 +192,7 @@ js/schema.js        categories, labels, types and descriptions for known setting
 js/store.js         loaded files, undo/redo, override inheritance
 js/pages.js         task pages: the built-in ones, your own, and how they resolve against files
 js/fsio.js          folder access, scanning, saving, zip reading and writing
+js/adb.js           Android devices over USB: the adb protocol on WebUSB, shown to the editor as a folder
 js/batch.js         batch operations
 js/ui.js            DOM helpers, dialogs, typed controls
 js/sidebar.js       file tree
@@ -175,6 +202,7 @@ js/app.js           open / save flows, top bar, shortcuts
 js/demo.js          sample data for "Try the demo"
 tools/android-sync.js   pull and push an Android device's configs over adb (Node, not part of the site)
 tests/run.js        logic tests: node tests/run.js
+tests/fake-adbd.js  a pretend Android device for the tests
 ```
 
 Shortcuts: `Ctrl+S` save the current file, `Ctrl+Shift+S` save all, `Ctrl+K` search, `Ctrl+Z` / `Ctrl+Y` undo / redo.

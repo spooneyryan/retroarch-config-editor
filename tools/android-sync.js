@@ -487,4 +487,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { sh, parseDevices, readSetting, normDevice, isInside, usableDir, storable, compare, devicePath, isPrivate, parseArgs };
+module.exports = { findAdb, sh, parseDevices, readSetting, normDevice, isInside, usableDir, storable, compare, devicePath, isPrivate, parseArgs };
