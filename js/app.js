@@ -10,6 +10,7 @@
   let active = 'editor';
   let els = {};
   let lastDirHandle = null;
+  let device = null; // the Android device the open files live on, if any
 
   /* ---------------------------------------------------------------- prefs */
   function loadPrefs() {
@@ -33,8 +34,10 @@
   }
 
   /* ---------------------------------------------------------------- busy overlay */
-  function busy(text) {
+  function busy(text, onCancel) {
     els.busyText.textContent = text;
+    els.busyCancel.hidden = !onCancel;
+    els.busyCancel.onclick = onCancel || null;
     els.busy.hidden = false;
   }
   function idle() { els.busy.hidden = true; }
@@ -146,6 +149,96 @@
     } catch (err) { idle(); ui.toast('Could not read the dropped items: ' + err.message, 'error'); }
   }
 
+  /* ---------------------------------------------------------------- Android device over USB */
+  const onDevice = () => !!device && store.root === device.root;
+
+  function deviceError(e) {
+    console.error(e);
+    ui.dialog({
+      title: 'Could not connect to the device',
+      content: h('div', null, h('p', e.message),
+        h('p.muted', 'The device needs USB debugging turned on in its developer options, and only one program can use that connection at a time.')),
+    });
+  }
+
+  async function pickUsb() {
+    try { return await navigator.usb.requestDevice({ filters: [RA.adb.USB_FILTER] }); }
+    catch (e) {
+      // NotFoundError is the chooser being closed without a choice.
+      if (e.name !== 'NotFoundError') ui.toast('The browser could not list USB devices: ' + e.message, 'error');
+      return null;
+    }
+  }
+
+  // Connect to a chosen USB device; `into` re-attaches one that was unplugged. Leaves the busy overlay up on success.
+  async function attachUsb(usb, into) {
+    let cancelled = false, transport = null;
+    const cancel = () => { cancelled = true; idle(); if (transport) transport.close(); };
+    busy('Connecting to ' + (usb.productName || 'the device') + '…', cancel);
+    try {
+      return await RA.adb.connect(usb, {
+        into,
+        onTransport: (t) => { transport = t; if (cancelled) t.close(); },
+        onAuthorize: () => busy('Unlock the device and tap Allow on its "Allow USB debugging?" prompt…', cancel),
+      });
+    } catch (e) {
+      idle();
+      if (!cancelled) deviceError(e);
+      return null;
+    }
+  }
+
+  async function connectDevice() {
+    if (!(await confirmDiscard())) return;
+    const usb = await pickUsb();
+    if (!usb) return;
+    const dev = await attachUsb(usb);
+    if (!dev) return;
+    busy('Looking for RetroArch on ' + dev.model + '…');
+    let root;
+    try { root = await RA.adb.openRetroArch(dev); }
+    catch (e) { idle(); dev.close().catch(() => {}); return deviceError(e); }
+    const previous = device;
+    device = dev;
+    await loadDirectory(root, dev.model);
+    if (store.root === root) { if (previous && previous !== dev) previous.close().catch(() => {}); }
+    else { device = previous; dev.close().catch(() => {}); }
+  }
+
+  // The device stays connected only while its files are the ones open.
+  function releaseDevice() {
+    if (device && store.root !== device.root) { const old = device; device = null; old.close().catch(() => {}); }
+  }
+
+  // True when the open files are not on a device, or the device is reachable (reconnecting it if the cable was pulled).
+  async function deviceLinked() {
+    if (!onDevice() || device.connected) return true;
+    const again = await ui.confirm(device.model + ' is not connected', 'Plug it back in, then reconnect. Your unsaved changes are still here.', 'Reconnect');
+    if (!again) return false;
+    const usb = await pickUsb();
+    if (!usb) return false;
+    if (device.serial && usb.serialNumber && usb.serialNumber !== device.serial) {
+      ui.toast('That is a different device from the one these files came from.', 'error');
+      return false;
+    }
+    const ok = await attachUsb(usb, device);
+    if (ok) idle();
+    return !!ok;
+  }
+
+  // RetroArch rewrites its settings when it closes, so saving underneath it is usually wasted.
+  async function deviceReadyToSave() {
+    if (!onDevice()) return true;
+    if (!(await deviceLinked())) return false;
+    let running;
+    try { running = await device.retroarchRunning(); }
+    catch (e) { ui.toast('Could not reach the device: ' + e.message, 'error'); return false; }
+    if (!running) return true;
+    return ui.confirm('RetroArch is running on ' + device.model,
+      'It rewrites its settings when it closes, which would undo this save. Quit RetroArch on the device first (Main Menu > Quit), then save again.',
+      'Save anyway', true);
+  }
+
   // The demo lives in the browser's private file system, so opening, saving,
   // backups and deletes run through the same code as a real folder.
   async function openDemo() {
@@ -181,6 +274,8 @@
         'Delete', true);
       if (!ok) return;
     }
+
+    if (!(await deviceReadyToSave())) return;
 
     try {
       if (!(await fsio.ensurePermission(store.root, true))) return ui.toast('Write access to the folder was not granted, so nothing was saved.', 'error');
@@ -337,8 +432,12 @@
     els.saveAll.disabled = !dirty;
     els.saveAll.lastChild.textContent = (dirMode ? 'Save all' : 'Download changes') + (dirty ? ' (' + dirty + ')' : '');
     els.rescan.hidden = !dirMode;
-    els.folder.replaceChildren(ui.icon('folder'), h('strong', store.rootName || 'No folder'),
-      h('span.mode' + (dirMode ? '.mode-rw' : '.mode-ro'), { title: dirMode ? 'Changes are written straight back to this folder when you save.' : 'Imported read-only: changes are downloaded as files instead of saved in place.' }, dirMode ? 'read/write' : 'read-only import'));
+    const usb = onDevice();
+    els.folder.replaceChildren(ui.icon(usb ? 'device' : 'folder'), h('strong', store.rootName || 'No folder'),
+      h('span.mode' + (dirMode ? '.mode-rw' : '.mode-ro'), {
+        title: usb ? 'Connected over USB. Changes are written straight to the device when you save.'
+          : dirMode ? 'Changes are written straight back to this folder when you save.' : 'Imported read-only: changes are downloaded as files instead of saved in place.',
+      }, usb ? (device.connected ? 'USB, read/write' : 'USB, disconnected') : dirMode ? 'read/write' : 'read-only import'));
     const ct = RA.views.changes.tab.querySelector('.tab-count');
     ct.textContent = dirty ? String(dirty) : '';
     ct.hidden = !dirty;
@@ -409,6 +508,7 @@
   async function rescan(skipConfirm) {
     if (store.mode !== 'dir' || !store.root) return;
     if (!skipConfirm && !(await confirmDiscard())) return;
+    if (!(await deviceLinked())) return;
     const sel = store.selected();
     await loadDirectory(store.root, store.rootName, sel ? sel.path : null);
     ui.toast('Reloaded ' + store.files.length + ' files from disk.');
@@ -423,6 +523,7 @@
       h('div.welcome-actions', null,
         rw ? ui.button('Open folder', { icon: 'folder', kind: 'primary', onclick: openFolder }) : null,
         rw && lastDirHandle ? ui.button('Reopen "' + lastDirHandle.name + '"', { icon: 'refresh', onclick: reopenLast }) : null,
+        RA.adb.supported ? ui.button('Connect Android device', { icon: 'device', onclick: connectDevice }) : null,
         ui.button(rw ? 'Import folder (read-only)' : 'Import folder', { icon: 'upload', kind: rw ? null : 'primary', onclick: () => els.dirInput.click() }),
         ui.button('Try the demo', { onclick: openDemo })),
       h('p.muted', 'You can also drop a folder anywhere on this page.'),
@@ -435,6 +536,8 @@
             : h('p', 'This browser cannot write to folders directly, so changes are downloaded as a .zip to extract over the originals. Chrome or Edge on desktop can save in place.')),
         h('div', null, h('h3', 'Where is my config?'),
           h('p', 'Windows: the RetroArch folder itself, such as C:\\RetroArch-Win64. Linux: ~/.config/retroarch. macOS: ~/Library/Application Support/RetroArch. Steam: steamapps/common/RetroArch.')),
+        RA.adb.supported ? h('div', null, h('h3', 'Android devices'),
+          h('p', 'A device plugged into this computer has no drive letter, so "Open folder" cannot see it. "Connect Android device" reads and writes its RetroArch configs over USB instead, including retroarch.cfg. Turn on USB debugging in the device\'s developer options first. Only one program can use that connection at a time: if adb is running on this computer, stop it with "adb kill-server".')) : null,
         h('div', null, h('h3', 'Before you save'),
           h('p', 'Close RetroArch first. With "Save configuration on quit" enabled it rewrites retroarch.cfg when it exits and would undo your edits. Backups (.bak) are on by default.')))));
   }
@@ -451,11 +554,13 @@
       folder: document.getElementById('folder'),
       busy: document.getElementById('busy'),
       busyText: document.getElementById('busy-text'),
+      busyCancel: ui.button('Cancel', { hidden: true }),
       dirInput: document.getElementById('dirInput'),
       tabs: document.getElementById('tabs'),
       views: document.getElementById('views'),
     };
 
+    els.busyText.parentNode.appendChild(els.busyCancel);
     els.undo = ui.button('Undo', { icon: 'undo', iconOnly: true, onclick: () => { const op = store.undo(); if (op) ui.toast('Undid: ' + op.label); } });
     els.redo = ui.button('Redo', { icon: 'redo', iconOnly: true, onclick: () => { const op = store.redo(); if (op) ui.toast('Redid: ' + op.label); } });
     els.rescan = ui.button('Reload from disk', { icon: 'refresh', iconOnly: true, title: 'Reload every file from disk', onclick: () => rescan(false) });
@@ -477,7 +582,15 @@
       els.tabs.appendChild(v.tab);
     }
 
+    store.on('files', releaseDevice);
     for (const evt of ['files', 'select', 'change', 'checked', 'saved']) store.on(evt, (data) => dispatch(evt, data));
+    if (RA.adb.supported) {
+      navigator.usb.addEventListener('disconnect', (e) => {
+        if (!device || e.device !== device.usb) return;
+        ui.toast(device.model + ' was disconnected. Your changes are still here: plug it back in before you save.', 'error', 8000);
+        setTimeout(updateBar, 50);
+      });
+    }
 
     els.dirInput.addEventListener('change', () => { const list = Array.from(els.dirInput.files); els.dirInput.value = ''; importList(list); });
 
